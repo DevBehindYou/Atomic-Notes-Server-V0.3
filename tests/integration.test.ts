@@ -570,6 +570,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   await t.test('pull bounds Drive requests and failed wipe retains metadata', async () => {
     assert.equal((await push(Array.from({ length: 7 }, () => row()))).status, 200);
     const response = await request('/notes/pull', 'GET', undefined, owner.token);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.equal(response.status, 200); assert.ok(((await response.json()) as { cursor: string }).cursor);
     // A page's reads run together (one Drive round trip per page), never more than a page.
     assert.ok(peakReads <= 10); assert.ok(peakReads > 4, `peak reads in flight: ${peakReads}`);
@@ -1826,6 +1827,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
 
   await t.test('OAuth state is stored hashed, bound to a cookie, and rejected when the binding or lifetime is wrong', async () => {
     const start = await app.request('/api/auth/google');
+    assert.equal(start.headers.get('cache-control'), 'no-store');
     assert.equal(start.status, 302);
     const cookie = start.headers.get('set-cookie')!;
     assert.match(cookie, /atomic_oauth_state=/); assert.match(cookie, /HttpOnly/i); assert.match(cookie, /SameSite=Lax/i);

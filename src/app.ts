@@ -15,6 +15,12 @@ import delegationRoute from './routes/delegation.js';
 import { registerErrorHandler } from './middleware/errorHandler.js';
 
 const app = new Hono().basePath('/api');
+// Sensitive responses include redirects and failures as well as successful reads.
+// Set the policy on the final response, including early middleware returns.
+app.use('*', async (c, next) => {
+  await next();
+  c.header('Cache-Control', 'no-store');
+});
 app.use('*', bodyLimit({ maxSize: 4 * 1024 * 1024, onError: (c) => c.json({ error: 'request_too_large' }, 413) }));
 
 app.use(
