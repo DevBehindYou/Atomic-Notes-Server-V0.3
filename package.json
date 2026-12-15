@@ -28,7 +28,7 @@
   "dependencies": {
     "googleapis": "150.0.1",
     "hono": "4.13.11",
-    "mongodb": "^6.10.0",
+    "mongodb": "7.10.0",
     "zod": "4.6.6"
   },
   "devDependencies": {
