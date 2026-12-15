@@ -34,6 +34,12 @@ if (process.argv[3] === 'invalid') {
   assert.deepEqual(await health.json(), { ok: true });
   const admin = await handler.fetch(new Request('https://atomic-notes-app-server-staging.vercel.app/api/admin/health'));
   assert.equal(admin.status, 401);
+  assert.equal(admin.headers.get('cache-control'), 'no-store');
+  for (const [path, status] of [['/auth/callback', 400], ['/auth/sessions', 401], ['/notes/pull', 401]]) {
+    const res = await handler.fetch(new Request('https://atomic-notes-app-server-staging.vercel.app/api' + path));
+    assert.equal(res.status, status, path);
+    assert.equal(res.headers.get('cache-control'), 'no-store', path);
+  }
   const missing = await handler.fetch(new Request('https://atomic-notes-app-server-staging.vercel.app/api/no-such-route'));
   assert.equal(missing.status, 404);
 }

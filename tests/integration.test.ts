@@ -1,3 +1,4 @@
+import { preventApiCaching } from '../src/middleware/preventApiCaching.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID, createHash } from 'node:crypto';
@@ -144,6 +145,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     async ensureAppFolders() { foldersEnsured++; missingFolder = ''; return { notesId: 'recreated-folder' }; },
   };
   const app = new Hono(); registerErrorHandler(app);
+  app.use('*', preventApiCaching);
   app.route('/api/notes', createNotesRoute(drive));
   app.route('/api/admin', admin); app.route('/api/public', publicRoute); app.route('/api/notifications', notificationsRoute);
   app.route('/api/energy', energyRoute); app.route('/api/atomicuser', profileRoute);
@@ -570,6 +572,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   await t.test('pull bounds Drive requests and failed wipe retains metadata', async () => {
     assert.equal((await push(Array.from({ length: 7 }, () => row()))).status, 200);
     const response = await request('/notes/pull', 'GET', undefined, owner.token);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.equal(response.status, 200); assert.ok(((await response.json()) as { cursor: string }).cursor);
     // A page's reads run together (one Drive round trip per page), never more than a page.
     assert.ok(peakReads <= 10); assert.ok(peakReads > 4, `peak reads in flight: ${peakReads}`);
@@ -1826,6 +1829,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
 
   await t.test('OAuth state is stored hashed, bound to a cookie, and rejected when the binding or lifetime is wrong', async () => {
     const start = await app.request('/api/auth/google');
+    assert.equal(start.headers.get('cache-control'), 'no-store');
     assert.equal(start.status, 302);
     const cookie = start.headers.get('set-cookie')!;
     assert.match(cookie, /atomic_oauth_state=/); assert.match(cookie, /HttpOnly/i); assert.match(cookie, /SameSite=Lax/i);
