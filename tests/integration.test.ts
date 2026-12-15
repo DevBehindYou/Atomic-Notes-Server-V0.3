@@ -1,3 +1,4 @@
+import { preventApiCaching } from '../src/middleware/preventApiCaching.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID, createHash } from 'node:crypto';
@@ -144,6 +145,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     async ensureAppFolders() { foldersEnsured++; missingFolder = ''; return { notesId: 'recreated-folder' }; },
   };
   const app = new Hono(); registerErrorHandler(app);
+  app.use('*', preventApiCaching);
   app.route('/api/notes', createNotesRoute(drive));
   app.route('/api/admin', admin); app.route('/api/public', publicRoute); app.route('/api/notifications', notificationsRoute);
   app.route('/api/energy', energyRoute); app.route('/api/atomicuser', profileRoute);
