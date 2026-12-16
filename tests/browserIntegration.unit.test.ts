@@ -1,0 +1,437 @@
+import assert from 'node:assert/strict';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import test from 'node:test';
+import { Hono } from 'hono';
+import type { Db } from 'mongodb';
+import type { SyncOperation } from '../src/lib/syncOperation.js';
+import type { BrowserStore } from '../src/db/browserStore.js';
+
+process.env.MONGODB_URI = 'mongodb://127.0.0.1:1/never_connect';
+delete process.env.ATOMIC_BROWSER_ENABLED;
+process.env.TOKEN_ENCRYPTION_KEY = Buffer.alloc(32, 8).toString('base64');
+const { encryptToken } = await import('../src/lib/crypto.js');
+const { fingerprintOf } = await import('../src/lib/syncFingerprint.js');
+const { noteContentHash } = await import('../src/lib/contentHash.js');
+const { createBrowserIntegration } = await import('../src/routes/browser.js');
+const { readBrowserConfig, MAX_API_BODY_BYTES, DELEGATION_WINDOW_MS } = await import('../src/lib/browserDelegation.js');
+const { default: server } = await import('../src/app.js');
+const { createNotesRoute } = await import('../src/routes/notes.js');
+
+const owner = randomUUID();
+const otherOwner = randomUUID();
+const binding = randomBytes(32).toString('base64url');
+const otherBinding = randomBytes(32).toString('base64url');
+const key = randomBytes(32);
+const config = {
+  key, origin: 'https://browser.example', clientId: 'synthetic-client',
+  redirectUri: 'https://central.example/api/auth/callback',
+};
+const prefix = 'https://central.example/api/browser';
+const emptyPush = JSON.stringify({ rows: [], requestId: randomUUID() });
+const created = '2026-12-14T00:00:00.000Z';
+const updated = '2026-12-15T00:00:00.000Z';
+const plainRow = (id: string) => ({ id, kind: 'text', title: 'fixture', body: '', items: [], pinned: false,
+  deleted: false, created_at: created, enc_v: 0, payload: null, base_version: 2 });
+
+function fixture() {
+  let clock = Date.now();
+  let indexed = true;
+  let challenge: string | null = null;
+  const nonces = new Set<string>();
+  const states = new Map<string, { bindingHash: string; origin: string; expiresAt: Date }>();
+  const tickets = new Map<string, { bindingHash: string; origin: string; ownerId: string; expiresAt: Date }>();
+  const sessions = new Map<string, string>();
+  const exchanges: string[] = [];
+  const dbCalls: string[] = [];
+  const protectedId = randomUUID();
+  const plainId = randomUUID();
+  const dates = { createdAt: new Date(created), updatedAt: new Date(updated) };
+  const protectedDoc = { _id: protectedId, userId: owner, encV: 1, localVersion: 4, kind: 'todo',
+    pinned: true, important: true, deleted: true, syncSequence: 3, ...dates };
+  const plainDoc = { _id: plainId, userId: owner, encV: 0, localVersion: 2, kind: 'text',
+    pinned: false, deleted: false, syncSequence: 4, driveFileId: 'synthetic-plain-file',
+    contentHash: noteContentHash(plainRow(plainId)), ...dates };
+  const operations = new Map<string, SyncOperation>();
+  let noteCount = 0;
+  let lastStandardSyncAt: Date | null = null;
+  let includePlain = false;
+  const driveReads: string[] = [];
+  const digest = (value: string) => createHash('sha256').update(value).digest('base64url');
+  const store: BrowserStore = {
+    async ready() { return indexed; },
+    async claimNonce(nonce) {
+      if (nonces.has(nonce)) return false;
+      nonces.add(nonce);
+      return true;
+    },
+    async saveState(state, binding, origin, expiresAt) {
+      states.set(state, { bindingHash: digest(binding), origin, expiresAt });
+    },
+    async consumeState(state, origin, now) {
+      const value = states.get(state);
+      if (value?.origin !== origin || value.expiresAt <= now) return null;
+      states.delete(state);
+      return value;
+    },
+    async saveHandoff(ticket, bindingHash, origin, ownerId, expiresAt) {
+      tickets.set(ticket, { bindingHash, origin, ownerId, expiresAt });
+    },
+    async consumeHandoff(ticket, binding, origin, now) {
+      const value = tickets.get(ticket);
+      if (value?.origin !== origin || value.expiresAt <= now || value.bindingHash !== digest(binding)) return null;
+      tickets.delete(ticket);
+      return value;
+    },
+    async createSession(token, ownerId) { sessions.set(token, ownerId); },
+    async readOwner(token) { return sessions.get(token) ?? null; },
+    async touchSession(token) { return sessions.get(token) ?? null; },
+    async revokeSession(token, ownerId) {
+      return sessions.get(token) === ownerId && sessions.delete(token);
+    },
+  };
+  const app = new Hono().basePath('/api');
+  const inputs: Parameters<typeof createBrowserIntegration>[0] = {
+    config, getStore: async () => store, now: () => new Date(clock),
+    googleAuthUrl(state, codeChallenge) {
+      challenge = codeChallenge;
+      const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+      url.search = new URLSearchParams({ state, client_id: config.clientId, response_type: 'code',
+        redirect_uri: config.redirectUri, code_challenge: codeChallenge, code_challenge_method: 'S256' }).toString();
+      return url.toString();
+    },
+    async googleOwner(code, verifier) {
+      assert.equal(digest(verifier), challenge);
+      exchanges.push(code);
+      if (code === 'synthetic-provider-failure') throw new Error('private provider details');
+      return owner;
+    },
+    drive: {
+      createNoteFile: async () => { assert.fail('unexpected Drive create'); },
+      updateNoteFile: async () => { assert.fail('unexpected Drive update'); },
+      deleteNoteFile: async () => { assert.fail('unexpected Drive delete'); },
+      getNoteFileContent: async (_access, _refresh, id) => {
+        driveReads.push(id);
+        assert.equal(id, plainDoc.driveFileId);
+        return { version: 1, id: plainId, kind: 'text', title: 'fixture', body: '', encV: 0,
+          createdAt: created, updatedAt: updated };
+      },
+    },
+    notesDb: async () => ({
+      collection(name: string) {
+        dbCalls.push(name);
+        if (name === 'operation_locks') return {
+          updateOne: async () => ({ upsertedCount: 1 }), deleteOne: async () => ({ deletedCount: 1 }),
+        };
+        if (name === 'sync_counters') return {
+          findOne: async (filter: unknown) => {
+            assert.deepEqual(filter, { _id: owner });
+            return { value: 4 };
+          },
+        };
+        if (name === 'google_accounts') return {
+          findOne: async (filter: unknown) => {
+            assert.deepEqual(filter, { userId: owner });
+            return { encryptedAccessToken: encryptToken('synthetic-access'),
+              encryptedRefreshToken: encryptToken('synthetic-refresh'), tokenExpiry: new Date(Date.now() + 3_600_000),
+              driveRootFolderId: 'synthetic-root' };
+          },
+        };
+        if (name === 'atomic_users') return {
+          findOne: async () => ({ lastStandardSyncAt, lastDailyGrantAt: new Date(), noteLimit: 2 }),
+        };
+        if (name === 'logs') return { insertOne: async () => ({ acknowledged: true }) };
+        if (name === 'sync_operations') return {
+          findOne: async (filter: { _id: string }) => operations.get(filter._id) ?? null,
+          find: () => ({ toArray: async () => [] }),
+          updateOne: async (filter: { _id: string }, update: { $push?: { results: SyncOperation['results'][number] };
+            $set?: Pick<SyncOperation, 'results' | 'status' | 'refunded'> }) => {
+            const operation = operations.get(filter._id);
+            assert.ok(operation && operation.status === 'pending');
+            if (update.$push) operation.results.push(update.$push.results);
+            if (update.$set) Object.assign(operation, update.$set);
+            return { matchedCount: 1 };
+          },
+        };
+        assert.equal(name, 'notes');
+        return {
+          countDocuments: async (filter: unknown) => {
+            assert.deepEqual(filter, { userId: owner, deleted: false });
+            return noteCount;
+          },
+          find(filter: Record<string, unknown>) {
+            if (filter._id) {
+              const ids = (filter._id as { $in: string[] }).$in;
+              return { toArray: async () => [protectedDoc, plainDoc].filter(doc => ids.includes(doc._id)) };
+            }
+            assert.equal(filter.userId, owner);
+            assert.equal(filter.encV, undefined);
+            const cursor = { sort: () => cursor, limit: () => cursor,
+              toArray: async () => includePlain ? [protectedDoc, plainDoc] : [protectedDoc] };
+            return cursor;
+          },
+        };
+      },
+    }) as unknown as Db,
+  };
+  const integration = createBrowserIntegration(inputs);
+  app.route('/browser', integration.route);
+  app.route('/notes', createNotesRoute(inputs.drive, {
+    getDb: inputs.notesDb,
+    auth: async (c, next) => { c.set('userId', owner); await next(); },
+  }));
+  app.get('/auth/callback', async c => await integration.callback(c) ?? c.json({ legacy: true }));
+  function signed(path: string, method = 'GET', options: {
+    token?: string; binding?: string; body?: string; timestamp?: number; nonce?: string;
+  } = {}) {
+    const { token = '', binding = '', body, timestamp = clock,
+      nonce = randomBytes(16).toString('hex') } = options;
+    const url = new URL(prefix + path);
+    // Match browser-gateway/upstream.ts byte for byte, including the absence of browser-only headers.
+    const hash = createHash('sha256').update(body ?? '').digest('hex');
+    const message = [timestamp, nonce, method, url.pathname + url.search, hash, token, binding].join('\n');
+    const headers = new Headers({
+      'X-Atomic-Timestamp': String(timestamp), 'X-Atomic-Nonce': nonce,
+      'X-Atomic-Signature': createHmac('sha256', key).update(message, 'utf8').digest('hex'),
+    });
+    if (token) headers.set('Authorization', 'Bearer ' + token);
+    if (binding) headers.set('X-Atomic-Browser-Binding', binding);
+    if (body !== undefined) headers.set('Content-Type', 'application/json');
+    return new Request(url, { method, headers, body });
+  }
+  async function login() {
+    const response = await app.request(signed('/login', 'POST', { binding, body: '' }));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    return new URL((await response.json() as { url: string }).url);
+  }
+  function callback(state: string, code = 'synthetic-code', suffix = '') {
+    return app.request(config.redirectUri + '?' + new URLSearchParams({ state, code }) + suffix);
+  }
+  async function establishSession() {
+    const url = await login();
+    const redirect = await callback(url.searchParams.get('state')!);
+    const finish = new URL(redirect.headers.get('location')!);
+    const response = await app.request(signed('/finish' + finish.search, 'GET', { binding }));
+    assert.equal(response.status, 200);
+    return (await response.json() as { token: string }).token;
+  }
+  function seedReceipt(requestId: string, rows: ReturnType<typeof plainRow>[], status: SyncOperation['status'],
+    results: SyncOperation['results'] = []) {
+    const _id = owner + ':' + requestId;
+    operations.set(_id, { _id, userId: owner, fingerprint: fingerprintOf(rows, 'standard'), mode: 'standard',
+      rowIds: rows.map(row => row.id), charged: 0, createdAt: new Date(),
+      previousStandardAt: null, status, results, refunded: 0 });
+  }
+  return { app, signed, login, callback, establishSession, exchanges, dbCalls, protectedId, plainId, driveReads,
+    seedReceipt, includePlain: () => { includePlain = true; }, useQuota: () => { noteCount = 2; },
+    startCooldown: () => { lastStandardSyncAt = new Date(); },
+    setClock: (time: number) => { clock = time; }, advance: (ms: number) => { clock += ms; }, removeIndexes: () => { indexed = false; } };
+}
+
+test('browser routes are absent by default and configuration accepts only the gateway origin and central callback', async () => {
+  assert.equal((await server.request(prefix + '/ready')).status, 404);
+  const env = {
+    ATOMIC_BROWSER_ENABLED: 'true', ATOMIC_BROWSER_ORIGIN: config.origin,
+    ATOMIC_BROWSER_DELEGATION_KEY: key.toString('hex'), MONGODB_URI: process.env.MONGODB_URI,
+    TOKEN_ENCRYPTION_KEY: Buffer.alloc(32).toString('base64'),
+    GOOGLE_CLIENT_ID: config.clientId, GOOGLE_CLIENT_SECRET: 'synthetic-client-secret',
+    GOOGLE_REDIRECT_URI: config.redirectUri,
+  };
+  assert.deepEqual(readBrowserConfig(env), config);
+  for (const bad of [
+    { ATOMIC_BROWSER_ENABLED: 'false' }, { ATOMIC_BROWSER_DELEGATION_KEY: 'bad' },
+    { ATOMIC_BROWSER_ORIGIN: 'http://browser.example' }, { ATOMIC_BROWSER_ORIGIN: config.origin + '/' },
+    { GOOGLE_REDIRECT_URI: config.redirectUri + '?next=x' },
+  ]) assert.equal(readBrowserConfig({ ...env, ...bad }), null);
+});
+
+test('delegation enforces exact method, credentials, body, query, replay window and index readiness', async () => {
+  const f = fixture();
+  assert.equal((await f.app.request(prefix + '/ready')).status, 401);
+  assert.equal((await f.app.request(f.signed('/ready'))).status, 200);
+  const request = f.signed('/ready');
+  const parallel = await Promise.all([f.app.request(request.clone()), f.app.request(request)]);
+  assert.deepEqual(parallel.map(result => result.status).sort(), [200, 401]);
+  const timestamp = Date.now();
+  f.setClock(timestamp);
+  for (const change of [-DELEGATION_WINDOW_MS, DELEGATION_WINDOW_MS]) {
+    assert.equal((await f.app.request(f.signed('/ready', 'GET', { timestamp: timestamp + change }))).status, 401);
+  }
+  const signed = f.signed('/login', 'POST', { binding, body: '' });
+  assert.equal((await f.app.request(new Request(signed.url, { method: 'POST', headers: signed.headers, body: 'x' }))).status, 401);
+  assert.equal((await f.app.request(new Request(signed.url + '?extra=x', { method: 'POST', headers: signed.headers }))).status, 401);
+  assert.equal((await f.app.request(f.signed('/ready', 'HEAD'))).status, 404);
+  assert.equal((await f.app.request(f.signed('/login', 'POST', { binding, token: binding }))).status, 401);
+  assert.equal((await f.app.request(f.signed('/notes/logout-attempt/complete', 'POST', { token: binding }))).status, 404);
+  assert.equal((await f.app.request(f.signed('/notes/push', 'POST', { token: binding,
+    body: 'x'.repeat(MAX_API_BODY_BYTES + 1) }))).status, 413);
+  f.setClock(Date.now());
+  f.removeIndexes();
+  assert.equal((await f.app.request(f.signed('/ready'))).status, 503);
+});
+
+test('callback uses PKCE and single-use state; the ticket is origin- and cookie-bound and redeems once', async () => {
+  const f = fixture();
+  const login = await f.login();
+  const state = login.searchParams.get('state')!;
+  assert.match(login.searchParams.get('code_challenge')!, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(login.searchParams.get('code_challenge_method'), 'S256');
+  assert.equal((await f.callback(state, undefined, '&state=other')).status, 400);
+  assert.equal((await f.callback(state, undefined, '&code=other')).status, 400);
+  assert.equal((await f.callback(state, undefined, '&error=access_denied')).status, 400);
+  assert.deepEqual(await (await f.callback('legacy-state')).json(), { legacy: true });
+
+  const response = await f.callback(state);
+  assert.equal(response.status, 303);
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const url = new URL(response.headers.get('location')!);
+  assert.equal(url.origin, config.origin);
+  assert.equal(url.pathname, '/api/browser/finish');
+  assert.deepEqual([...url.searchParams.keys()], ['ticket']);
+  assert.equal((await f.callback(state)).status, 400);
+  assert.deepEqual(f.exchanges, ['synthetic-code']);
+  const finish = '/finish' + url.search;
+  assert.equal((await f.app.request(f.signed(finish, 'GET', { binding: otherBinding }))).status, 401);
+  assert.equal((await f.app.request(f.signed(finish + '&ticket=' + binding, 'GET', { binding }))).status, 400);
+  const responses = await Promise.all([1, 2].map(() => f.app.request(f.signed(finish, 'GET', { binding }))));
+  assert.deepEqual(responses.map(result => result.status).sort(), [200, 401]);
+  const success = responses.find(result => result.ok)!;
+  assert.equal(success.headers.get('set-cookie'), null);
+  const { token } = await success.json() as { token: string };
+  assert.deepEqual(await (await f.app.request(f.signed('/session', 'GET', { token }))).json(), { ownerId: owner });
+});
+
+test('expired state and handoff stay invalid before cleanup; provider failures are sanitized', async () => {
+  const f = fixture();
+  const expiredState = (await f.login()).searchParams.get('state')!;
+  f.advance(10 * 60_000);
+  assert.equal((await f.callback(expiredState)).status, 400);
+  assert.equal(f.exchanges.length, 0);
+  const failedState = (await f.login()).searchParams.get('state')!;
+  const failure = await f.callback(failedState, 'synthetic-provider-failure');
+  assert.equal(failure.status, 502);
+  assert.deepEqual(await failure.json(), { error: 'google_login_failed' });
+  const freshState = (await f.login()).searchParams.get('state')!;
+  const redirect = await f.callback(freshState);
+  f.advance(60_000);
+  const finish = new URL(redirect.headers.get('location')!);
+  assert.equal((await f.app.request(f.signed('/finish' + finish.search, 'GET', { binding }))).status, 401);
+});
+
+test('notes and logout require one signed expected owner and use the stored owner for scope', async () => {
+  const f = fixture();
+  const token = await f.establishSession();
+  for (const [path, method, body] of [['/notes/pull', 'GET', undefined], ['/notes/push', 'POST', emptyPush],
+    ['/logout', 'POST', '']] as const) {
+    for (const query of ['', '?owner=invalid', '?owner=' + owner + '&owner=' + owner]) {
+      assert.equal((await f.app.request(f.signed(path + query, method, { token, body }))).status, 400);
+    }
+    const mismatch = await f.app.request(f.signed(path + '?owner=' + otherOwner, method, { token, body }));
+    assert.equal(mismatch.status, 403);
+    assert.deepEqual(await mismatch.json(), { error: 'owner_mismatch' });
+  }
+  assert.equal(f.dbCalls.length, 0);
+  const query = '?owner=' + owner;
+  const pull = await f.app.request(f.signed('/notes/pull' + query + '&after=1&encOnly=false', 'GET', { token }));
+  assert.equal(pull.status, 200);
+  const marker = { id: f.protectedId, version: 4, kind: 'todo', title: '', body: '', items: [],
+    pinned: true, important: true, deleted: true, created_at: created, updated_at: updated,
+    enc_v: 1, payload: null, protected: true };
+  const { rows, nextCursor, hasMore } = await pull.json() as { rows: unknown[]; nextCursor: number; hasMore: boolean };
+  assert.deepEqual({ rows, nextCursor, hasMore }, { rows: [marker], nextCursor: 4, hasMore: false });
+  assert.deepEqual(f.driveReads, []);
+  assert.equal(f.dbCalls.includes('google_accounts'), false);
+
+  f.includePlain();
+  const mixed = await f.app.request(f.signed('/notes/pull' + query + '&after=1&encOnly=true', 'GET', { token }));
+  const mixedRows = (await mixed.json() as { rows: Record<string, unknown>[] }).rows;
+  assert.deepEqual(mixedRows[0], marker);
+  assert.equal(mixedRows[1].id, f.plainId);
+  assert.equal(mixedRows[1].title, 'fixture');
+  assert.deepEqual(f.driveReads, ['synthetic-plain-file']);
+
+  const push = (body: object) => f.app.request(f.signed('/notes/push' + query, 'POST', {
+    token, body: JSON.stringify({ requestId: randomUUID(), rows: [], ...body }),
+  }));
+  assert.deepEqual(await (await push({ userId: otherOwner })).json(), { ok: true, results: [] });
+  assert.deepEqual(await (await push({ mode: 'instant' })).json(), { error: 'standard_mode_required' });
+  assert.deepEqual(await (await push({ logoutAttemptId: randomUUID() })).json(), { error: 'standard_mode_required' });
+  const authored = await push({ rows: [{ ...plainRow(f.protectedId), title: '', enc_v: 1,
+    payload: 'synthetic-ciphertext' }] });
+  assert.equal(authored.status, 403);
+  assert.deepEqual(await authored.json(), { error: 'protected_note' });
+  assert.deepEqual(await (await f.app.request(f.signed('/logout' + query, 'POST', { token, body: '' }))).json(),
+    { ok: true });
+  assert.equal((await f.app.request(f.signed('/session', 'GET', { token }))).status, 401);
+});
+
+
+test('processed receipts win after protection changes and pending mixed operations settle per row', async () => {
+  const f = fixture();
+  const token = await f.establishSession();
+  const push = (requestId: string, rows: ReturnType<typeof plainRow>[]) => f.app.request(f.signed(
+    '/notes/push?owner=' + owner, 'POST', { token, body: JSON.stringify({ requestId, rows }) },
+  ));
+  const protectedEdit = { ...plainRow(f.protectedId), base_version: 4, deleted: true };
+  const completed = randomUUID();
+  const success = { id: f.protectedId, ok: true, version: 3 };
+  f.seedReceipt(completed, [protectedEdit], 'complete', [success]);
+  const replay = await push(completed, [protectedEdit]);
+  assert.equal(replay.status, 200);
+  assert.deepEqual((await replay.json() as { results: unknown[] }).results, [success]);
+  assert.deepEqual(f.dbCalls, ['operation_locks', 'sync_operations']);
+  const changed = await push(completed, [{ ...protectedEdit, title: 'different' }]);
+  assert.equal(changed.status, 409);
+  assert.deepEqual(await changed.json(), { error: 'sync_request_mismatch' });
+
+  const pending = randomUUID();
+  const batch = [protectedEdit, plainRow(f.plainId)];
+  f.seedReceipt(pending, batch, 'pending');
+  const mixed = await push(pending, batch);
+  assert.equal(mixed.status, 502);
+  const receipt = await mixed.json() as { results: unknown[] };
+  assert.deepEqual(receipt.results, [
+    { id: f.protectedId, ok: false, error: 'note_protected', version: 4 },
+    { id: f.plainId, ok: true, version: 2, updated_at: updated, unchanged: true },
+  ]);
+  assert.deepEqual(await (await push(pending, batch)).json(), receipt);
+  assert.deepEqual(f.driveReads, []);
+});
+
+test('only a fresh quota refusal proves no rows committed; cooldown preserves the standard sync response', async () => {
+  const f = fixture();
+  const token = await f.establishSession();
+  const row = plainRow(randomUUID());
+  const push = (requestId: string, rows = [row]) => f.app.request(f.signed('/notes/push?owner=' + owner, 'POST', {
+    token, body: JSON.stringify({ requestId, rows }),
+  }));
+  f.startCooldown();
+  const cooldown = await push(randomUUID());
+  assert.equal(cooldown.status, 429);
+  const body = await cooldown.json() as { retry_after_seconds: number };
+  assert.deepEqual(body, { error: 'sync_cooldown', retry_after_seconds: body.retry_after_seconds });
+  assert.ok(body.retry_after_seconds > 0 && body.retry_after_seconds <= 3600);
+  assert.equal(cooldown.headers.get('retry-after'), String(body.retry_after_seconds));
+
+  f.useQuota();
+  const refusal = await push(randomUUID());
+  assert.equal(refusal.status, 409);
+  assert.deepEqual(await refusal.json(), { error: 'note_limit_reached', limit: 2, noRowsCommitted: true });
+  const pendingId = randomUUID();
+  const committed = { id: f.plainId, ok: true, version: 2 };
+  const rows = [plainRow(f.plainId), row];
+  f.seedReceipt(pendingId, rows, 'pending', [committed]);
+  const resumed = await push(pendingId, rows);
+  assert.equal(resumed.status, 502);
+  const settled = await resumed.json();
+  assert.deepEqual(settled, { error: 'note_sync_failed', ok: false, results: [
+    committed, { id: row.id, ok: false, error: 'note_write_failed' },
+  ], charged: 0, refunded: 0 });
+  assert.deepEqual(await (await push(pendingId, rows)).json(), settled);
+  assert.deepEqual(f.driveReads, []);
+  const mobile = await f.app.request('/api/notes/push', { method: 'POST',
+    body: JSON.stringify({ requestId: randomUUID(), rows: [row] }) });
+  assert.equal(mobile.status, 409);
+  assert.deepEqual(await mobile.json(), { error: 'note_limit_reached', limit: 2 });
+});

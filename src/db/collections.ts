@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { Db } from 'mongodb';
+import { ensureBrowserIndex } from './browserStore.js';
 import { refundCreditMetadataSchema } from '../lib/refundCredit.js';
 
 // Every schema below is annotated with the real Supabase/Postgres column names
@@ -325,6 +326,7 @@ export const collections = {
 
 /** Call once at startup (or via a one-off script) — indexes are not auto-created. */
 export async function ensureIndexes(db: Db) {
+  if (process.env.ATOMIC_BROWSER_ENABLED === 'true') await ensureBrowserIndex(db);
   await collections.coinLots(db).createIndex({ userId: 1, expiresAt: 1, creditedAt: 1, _id: 1 });
   await collections.coinLots(db).createIndex({ userId: 1, creditedAt: -1, _id: -1 });
   await collections.coinOperations(db).createIndex({ userId: 1, requestId: 1 }, { unique: true });

@@ -2,7 +2,7 @@ import { appendLedger } from './ledger.js';
 import { randomUUID } from 'node:crypto';
 import { fingerprintOf } from './syncFingerprint.js';
 export { fingerprintOf } from './syncFingerprint.js';
-import type { Db, ClientSession } from 'mongodb';
+import type { Db, ClientSession, FindOptions } from 'mongodb';
 import { collections, type AtomicUserDoc } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
 import { ENERGY, EnergyError, dailyGrantDue, energyGrantDaily, energyWallet } from './energy.js';
@@ -36,8 +36,9 @@ const logoutRequired = () => httpError('sync_logout_required', 409);
  * operation is the authoritative answer to a retry, so callers use this
  * before any quota, token or ownership check that could block recovery.
  */
-export async function findSync(db: Db, userId: string, requestId: string, rows: unknown[], mode: 'standard' | 'instant') {
-  const previous = await syncOperations(db).findOne({ _id: operationId(userId, requestId) });
+export async function findSync(db: Db, userId: string, requestId: string, rows: unknown[], mode: 'standard' | 'instant',
+  options?: Pick<FindOptions, 'readPreference'>) {
+  const previous = await syncOperations(db).findOne({ _id: operationId(userId, requestId) }, options ?? {});
   if (!previous) return null;
   if (previous.fingerprint !== fingerprintOf(rows, mode)) throw mismatch();
   if (needsRecovery(previous)) throw recoveryRequired();
