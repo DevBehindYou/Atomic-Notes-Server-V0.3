@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { Hono } from 'hono';
 import { MongoClient, type AnyBulkWriteOperation, type ClientSession, type Db } from 'mongodb';
 import type { NoteDoc } from '../src/db/collections.js';
@@ -17,6 +17,7 @@ const { createBrowserIntegration } = await import('../src/routes/browser.js');
 const { readBrowserConfig, MAX_API_BODY_BYTES, DELEGATION_WINDOW_MS } = await import('../src/lib/browserDelegation.js');
 const { default: server } = await import('../src/app.js');
 const { createNotesRoute } = await import('../src/routes/notes.js');
+const { registerErrorHandler } = await import('../src/middleware/errorHandler.js');
 
 const owner = randomUUID();
 const otherOwner = randomUUID();
@@ -49,15 +50,22 @@ function fixture() {
   const dates = { createdAt: new Date(created), updatedAt: new Date(updated) };
   const protectedDoc = { _id: protectedId, userId: owner, encV: 1, localVersion: 4, kind: 'todo',
     pinned: true, important: true, deleted: true, syncSequence: 3, ...dates };
-  const plainDoc = { _id: plainId, userId: owner, encV: 0, localVersion: 2, kind: 'text',
+  const plainDoc: NoteDoc = { _id: plainId, userId: owner, encV: 0, localVersion: 2, kind: 'text',
     pinned: false, deleted: false, syncSequence: 4, driveFileId: 'synthetic-plain-file',
-    contentHash: noteContentHash(plainRow(plainId)), ...dates };
+    contentHash: noteContentHash(plainRow(plainId)), folderId: null, syncStatus: 'synced',
+    driveRevisionId: null, lastSyncedAt: null, ...dates };
+  let plainDriveContent: Record<string, unknown> = {
+    version: 1, id: plainId, kind: 'text', title: 'fixture', body: '', encV: 0,
+    createdAt: created, updatedAt: updated,
+  };
   const operations = new Map<string, SyncOperation>();
   let noteCount = 0;
   let lockHeld = false;
   let allowDriveWrites = false;
   let standardDebits = 0;
   let rejectRefusalWrite = false;
+  let rejectNextMetadataWrite = false;
+  const refusalCounters = new Map<string, number>();
   let sequence = 4;
   const savedNotes: NoteDoc[] = [];
   const driveWrites: string[] = [];
@@ -98,6 +106,7 @@ function fixture() {
     },
   };
   const app = new Hono().basePath('/api');
+  registerErrorHandler(app);
   const inputs: Parameters<typeof createBrowserIntegration>[0] = {
     config, getStore: async () => store, now: () => new Date(clock),
     googleAuthUrl(state, codeChallenge) {
@@ -119,13 +128,18 @@ function fixture() {
         driveWrites.push(name);
         return { id: 'synthetic-drive-file-' + driveWrites.length };
       },
-      updateNoteFile: async () => { assert.fail('unexpected Drive update'); },
+      updateNoteFile: async (_access, _refresh, id, content) => {
+        assert.ok(allowDriveWrites && lockHeld);
+        assert.equal(id, plainDoc.driveFileId);
+        driveWrites.push(id);
+        plainDriveContent = { ...content };
+        return { id, headRevisionId: 'synthetic-revision-' + driveWrites.length };
+      },
       deleteNoteFile: async () => { assert.fail('unexpected Drive delete'); },
       getNoteFileContent: async (_access, _refresh, id) => {
         driveReads.push(id);
         assert.equal(id, plainDoc.driveFileId);
-        return { version: 1, id: plainId, kind: 'text', title: 'fixture', body: '', encV: 0,
-          createdAt: created, updatedAt: updated };
+        return plainDriveContent;
       },
     },
     notesDb: async () => ({
@@ -168,6 +182,19 @@ function fixture() {
         };
         if (name === 'energy_ledger') return { insertOne: async () => ({ acknowledged: true }) };
         if (name === 'logs') return { insertOne: async () => ({ acknowledged: true }) };
+        if (name === 'browser_security') return {
+          updateOne: async (filter: { _id: string; count: { $lt: number } }, _update: unknown,
+            options: { upsert?: boolean }) => {
+            assert.equal(lockHeld, true);
+            const count = refusalCounters.get(filter._id) ?? 0;
+            if (count < filter.count.$lt) {
+              refusalCounters.set(filter._id, count + 1);
+              return count === 0 ? { upsertedCount: 1 } : { matchedCount: 1 };
+            }
+            if (options.upsert) throw Object.assign(new Error('duplicate'), { code: 11000 });
+            return { matchedCount: 0 };
+          },
+        };
         if (name === 'sync_operations') return {
           findOne: async (filter: { _id: string }, options?: { readConcern?: string }) => {
             if (options?.readConcern) assert.equal(options.readConcern, 'majority');
@@ -199,7 +226,21 @@ function fixture() {
         assert.equal(name, 'notes');
         return {
           bulkWrite: async (operations: AnyBulkWriteOperation<NoteDoc>[]) => {
+            if (rejectNextMetadataWrite) {
+              rejectNextMetadataWrite = false;
+              sequence -= operations.length; // The failed transaction also rolls back sequence allocation.
+              throw new Error('synthetic metadata rejection');
+            }
             for (const operation of operations) {
+              if ('updateOne' in operation) {
+                const { filter, update } = operation.updateOne;
+                assert.deepEqual(filter, { _id: plainId, userId: owner });
+                assert.ok(!Array.isArray(update));
+                Object.assign(plainDoc, update.$set);
+                assert.deepEqual(update.$inc, { localVersion: 1 });
+                plainDoc.localVersion++;
+                continue;
+              }
               assert.ok('insertOne' in operation);
               const document = operation.insertOne.document;
               assert.equal(typeof document._id, 'string');
@@ -219,8 +260,11 @@ function fixture() {
             }
             assert.equal(filter.userId, owner);
             assert.equal(filter.encV, undefined);
-            const cursor = { sort: () => cursor, limit: () => cursor,
-              toArray: async () => includePlain ? [protectedDoc, plainDoc] : [protectedDoc] };
+            const range = filter.syncSequence as { $gt?: number; $lte: number };
+            const pullRows = includePlain ? [protectedDoc, plainDoc] : [protectedDoc];
+            const cursor = { sort: () => cursor, limit: () => cursor, toArray: async () =>
+              pullRows.filter(doc => (doc.syncSequence ?? 0) > (range.$gt ?? -1) &&
+                (doc.syncSequence ?? 0) <= range.$lte) };
             return cursor;
           },
         };
@@ -281,6 +325,7 @@ function fixture() {
     setNoteCount: (count: number) => { noteCount = count; },
     enableDriveWrites: () => { allowDriveWrites = true; },
     refuseWithoutStorage: () => { rejectRefusalWrite = true; },
+    rejectMetadataOnce: () => { rejectNextMetadataWrite = true; },
     proof: (id: string) => ({ operation: operations.get(owner + ':' + id), driveWrites, savedNotes, standardDebits }),
     startCooldown: () => { lastStandardSyncAt = new Date(); },
     setClock: (time: number) => { clock = time; }, advance: (ms: number) => { clock += ms; }, removeIndexes: () => { indexed = false; } };
@@ -454,7 +499,7 @@ test('processed receipts win after protection changes and pending mixed operatio
     { id: f.plainId, ok: true, version: 2, updated_at: updated, unchanged: true },
   ]);
   assert.deepEqual(await (await push(pending, batch)).json(), receipt);
-  assert.deepEqual(f.driveReads, []);
+  assert.deepEqual(f.driveReads, ['synthetic-plain-file']);
 });
 
 test('only a fresh quota refusal proves no rows committed; cooldown preserves the standard sync response', async () => {
@@ -494,14 +539,18 @@ test('only a fresh quota refusal proves no rows committed; cooldown preserves th
   assert.deepEqual(await mobile.json(), { error: 'note_limit_reached', limit: 2 });
 });
 
-test('a quota refusal survives newly available space, and a new ID can commit the same rows', async t => {
+function mockMongoTransactions(t: TestContext) {
   t.mock.method(MongoClient.prototype, 'connect', async function (this: MongoClient) { return this; });
   t.mock.method(MongoClient.prototype, 'startSession', () => {
     const session = { withTransaction: async (run: (session: ClientSession) => Promise<unknown>) => run(session as ClientSession),
       inTransaction: () => true, endSession: async () => {} };
     return session;
   });
+}
 
+test('quota refusal creation is capped, but stored and frozen requests can still be retried', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(created) });
+  mockMongoTransactions(t);
   const f = fixture();
   const token = await f.establishSession();
   const rows = [plainRow(randomUUID()), plainRow(randomUUID())];
@@ -524,24 +573,34 @@ test('a quota refusal survives newly available space, and a new ID can commit th
   assert.equal(proof.standardDebits, 0);
   assert.equal(proof.driveWrites.length, 0);
 
-  f.setNoteCount(0);
-  f.enableDriveWrites();
+  for (let i = 0; i < 3; i++) assert.equal((await push(randomUUID())).status, 409);
+  const frozenId = randomUUID();
+  const throttled = await push(frozenId);
+  assert.equal(throttled.status, 429);
+  const wait = Number(throttled.headers.get('retry-after'));
+  assert.ok(wait > 0 && wait <= 900);
+  assert.deepEqual(await throttled.json(), { error: 'quota_refusal_rate_limited', retry_after_seconds: wait });
+  assert.deepEqual(f.proof(frozenId), { operation: undefined, driveWrites: [], savedNotes: [], standardDebits: 0 });
+
+  f.dbCalls.length = 0;
   const replay = await push(refusedId);
   assert.equal(replay.status, 409);
   assert.deepEqual(await replay.json(), refusal);
+  assert.deepEqual(f.dbCalls, ['operation_locks', 'sync_operations']);
   const collision = await push(refusedId, rows.slice(0, 1));
   assert.equal(collision.status, 409);
   assert.deepEqual(await collision.json(), { error: 'sync_request_mismatch' });
   assert.equal(f.proof(refusedId).standardDebits, 0);
   assert.equal(f.proof(refusedId).driveWrites.length, 0);
 
-  const admittedId = randomUUID();
-  const admitted = await push(admittedId);
+  f.setNoteCount(0);
+  f.enableDriveWrites();
+  const admitted = await push(frozenId);
   assert.equal(admitted.status, 200);
-  assert.deepEqual(f.proof(admittedId).savedNotes.map(note => note._id), rows.map(row => row.id));
-  assert.equal(f.proof(admittedId).driveWrites.length, 2);
-  assert.equal(f.proof(admittedId).standardDebits, 1);
-  assert.equal(f.proof(admittedId).operation?.status, 'complete');
+  assert.deepEqual(f.proof(frozenId).savedNotes.map(note => note._id), rows.map(row => row.id));
+  assert.equal(f.proof(frozenId).driveWrites.length, 2);
+  assert.equal(f.proof(frozenId).standardDebits, 1);
+  assert.equal(f.proof(frozenId).operation?.status, 'complete');
   assert.deepEqual(await (await push(refusedId)).json(), refusal);
 });
 
@@ -560,3 +619,85 @@ test('a failed quota receipt write emits no terminal guarantee', async () => {
   assert.equal(f.proof(id).standardDebits, 0);
   assert.deepEqual(f.proof(id).driveWrites, []);
 });
+
+for (const reverted of [false, true]) {
+  const title = reverted ? 'a browser push repairs reverted content after an interrupted Drive overwrite'
+    : 'a browser pull identifies an interrupted note without content and a fresh push repairs its existing revision';
+  test(title, async t => {
+    mockMongoTransactions(t);
+    const f = fixture();
+    const token = await f.establishSession();
+    f.includePlain();
+    f.enableDriveWrites();
+    f.rejectMetadataOnce();
+    const row = { ...plainRow(f.plainId), body: 'synthetic edit accepted by Drive' };
+    const requestId = randomUUID();
+    f.seedReceipt(requestId, [row], 'pending');
+    const push = (id: string, draft = row) => f.app.request(f.signed('/notes/push?owner=' + owner, 'POST', {
+      token, body: JSON.stringify({ requestId: id, rows: [draft] }),
+    }));
+    const pull = (expectedOwner = owner) =>
+      f.app.request(f.signed('/notes/pull?owner=' + expectedOwner + '&after=3', 'GET', { token }));
+
+    const failed = await push(requestId);
+    assert.equal(failed.status, 502);
+    const receipt = await failed.json();
+    assert.deepEqual(receipt, { error: 'note_sync_failed', ok: false, results: [
+      { id: f.plainId, ok: false, error: 'note_write_failed' },
+    ], charged: 0, refunded: 0 });
+
+    const mismatch = await pull();
+    assert.equal(mismatch.status, 409);
+    assert.deepEqual(await mismatch.json(), { error: 'note_content_mismatch', noteId: f.plainId, version: 2 });
+    const foreign = await pull(otherOwner);
+    assert.equal(foreign.status, 403);
+    assert.deepEqual(await foreign.json(), { error: 'owner_mismatch' });
+    const native = await f.app.request('/api/notes/pull?after=3');
+    assert.equal(native.status, 409);
+    assert.deepEqual(await native.json(), { error: 'note_content_mismatch' });
+
+    assert.deepEqual(await (await push(requestId)).json(), receipt);
+    assert.deepEqual(f.proof(requestId).driveWrites, ['synthetic-plain-file']);
+
+    const repairRow = reverted ? plainRow(f.plainId) : row;
+    if (reverted) {
+      const nativeRequestId = randomUUID();
+      f.seedReceipt(nativeRequestId, [repairRow], 'pending');
+      const readsBeforeNative = f.driveReads.length;
+      const nativeUnchanged = await f.app.request('/api/notes/push', {
+        method: 'POST', body: JSON.stringify({ requestId: nativeRequestId, rows: [repairRow] }),
+      });
+      assert.equal(nativeUnchanged.status, 200);
+      assert.deepEqual(await nativeUnchanged.json(), { ok: true, results: [
+        { id: f.plainId, ok: true, version: 2, updated_at: updated, unchanged: true },
+      ], charged: 0, refunded: 0 });
+      assert.equal(f.driveReads.length, readsBeforeNative);
+    }
+
+    const repairId = randomUUID();
+    const readsBeforeRepair = f.driveReads.length;
+    const repaired = await push(repairId, repairRow);
+    assert.equal(repaired.status, 200);
+    assert.equal(f.driveReads.length - readsBeforeRepair, reverted ? 1 : 0);
+    const page = await pull();
+    assert.equal(page.status, 200);
+    const { rows, nextCursor } = await page.json() as { rows: { id: string; body: string; version: number }[]; nextCursor: number };
+    assert.equal(nextCursor, 5);
+    assert.deepEqual(rows.map(({ id, body, version }) => ({ id, body, version })), [
+      { id: f.plainId, body: repairRow.body, version: 3 },
+    ]);
+    assert.deepEqual(f.proof(repairId).driveWrites, ['synthetic-plain-file', 'synthetic-plain-file']);
+    assert.deepEqual(f.proof(repairId).savedNotes, []);
+
+    if (reverted) {
+      const readsBeforeUnchanged = f.driveReads.length;
+      const confirmed = await push(randomUUID(), { ...repairRow, base_version: 3 });
+      assert.equal(confirmed.status, 200);
+      const { results } = await confirmed.json() as { results: SyncOperation['results'] };
+      assert.equal(results[0].version, 3);
+      assert.equal(results[0].unchanged, true);
+      assert.equal(f.driveReads.length - readsBeforeUnchanged, 1);
+      assert.equal(f.proof(repairId).driveWrites.length, 2);
+    }
+  });
+}

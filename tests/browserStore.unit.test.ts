@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Db } from 'mongodb';
-import { createMongoBrowserStore, ensureBrowserIndex, hashBrowserValue, randomBrowserCredential } from '../src/db/browserStore.js';
+import { claimBrowserQuotaRefusal, createMongoBrowserStore, ensureBrowserIndex, hashBrowserValue, randomBrowserCredential } from '../src/db/browserStore.js';
 
 const syntheticOwner = '11036ba6-24df-4ddc-8839-9dfa3cb28500';
 const now = new Date('2026-12-16T00:00:00.000Z');
@@ -12,17 +12,20 @@ const majority = { writeConcern: { w: 'majority' } };
 
 function fixture() {
   let indexes: object[] = [{ name: '_id_', key: { _id: 1 } }, ttl];
-  let receiptIndexes: object[] = [{ name: '_id_', key: { _id: 1 } }];
+  const retentionIndexes = new Map<string, object[]>([
+    ['notes', [{ name: '_id_', key: { _id: 1 } }]],
+    ['sync_operations', [{ name: '_id_', key: { _id: 1 } }]],
+  ]);
   const calls: unknown[][] = [];
   const inserted = new Set<string>();
   const db = {
     collection(name: string) {
-      assert.ok(name === 'browser_security' || name === 'sync_operations');
+      assert.ok(name === 'browser_security' || retentionIndexes.has(name));
       return {
         async createIndex(...args: unknown[]) { calls.push(['createIndex', ...args]); },
         listIndexes: (...args: unknown[]) => {
-          calls.push(['listIndexes', ...args]);
-          return { toArray: async () => name === 'sync_operations' ? receiptIndexes : indexes };
+          calls.push(['listIndexes', name, ...args]);
+          return { toArray: async () => retentionIndexes.get(name) ?? indexes };
         },
         async insertOne(doc: { _id: string }, options: unknown) {
           calls.push(['insertOne', doc, options]);
@@ -37,7 +40,7 @@ function fixture() {
     },
   } as unknown as Db;
   return { db, store: createMongoBrowserStore(db), calls, setIndexes: (values: object[]) => { indexes = values; },
-    setReceiptIndexes: (values: object[]) => { receiptIndexes = values; } };
+    setRetentionIndexes: (name: string, values: object[]) => retentionIndexes.set(name, values) };
 }
 
 test('storage readiness requires a full expiry TTL index and the built-in unique ID index', async () => {
@@ -46,7 +49,8 @@ test('storage readiness requires a full expiry TTL index and the built-in unique
   assert.deepEqual(f.calls[0], ['createIndex', { expiresAt: 1 },
     { name: ttl.name, expireAfterSeconds: 0, ...majority }]);
   assert.equal(await f.store.ready(), true);
-  assert.deepEqual(f.calls[1], ['listIndexes', { readPreference: 'primary' }]);
+  assert.deepEqual(f.calls.slice(1), ['browser_security', 'notes', 'sync_operations'].map(
+    name => ['listIndexes', name, { readPreference: 'primary' }]));
   for (const index of [
     { ...ttl, expireAfterSeconds: 1 }, { ...ttl, key: { expiresAt: 1, origin: 1 } },
     { ...ttl, partialFilterExpression: { ownerId: { $exists: true } } },
@@ -54,9 +58,16 @@ test('storage readiness requires a full expiry TTL index and the built-in unique
     f.setIndexes([{ name: '_id_', key: { _id: 1 } }, index]);
     assert.equal(await f.store.ready(), false);
   }
-  f.setReceiptIndexes([{ name: 'createdAt_1', key: { createdAt: 1 }, expireAfterSeconds: 2_592_000 }]);
-  assert.equal(await f.store.ready(), false);
-  f.setReceiptIndexes([{ name: '_id_', key: { _id: 1 } }]);
+  f.setIndexes([{ name: '_id_', key: { _id: 1 } }, ttl]);
+  for (const [name, index] of [
+    ['notes', { name: 'tombstone_ttl', key: { updatedAt: 1 }, partialFilterExpression: { deleted: true } }],
+    ['sync_operations', { name: 'createdAt_1', key: { createdAt: 1 } }],
+  ] as const) {
+    f.setRetentionIndexes(name, [{ ...index, expireAfterSeconds: 2_592_000 }]);
+    assert.equal(await f.store.ready(), false);
+    f.setRetentionIndexes(name, [{ name: '_id_', key: { _id: 1 } }]);
+    assert.equal(await f.store.ready(), true);
+  }
   f.setIndexes([ttl]);
   assert.equal(await f.store.ready(), false);
 });
@@ -102,4 +113,52 @@ test('session touches are monotonic and capped by the absolute expiry; revocatio
       { ...majority, projection: { ownerId: 1 } }],
     ['deleteOne', { ...active, ownerId: syntheticOwner }, majority],
   ]);
+});
+
+test('quota refusal reservations share a bounded majority-written TTL counter across instances', async () => {
+  const counters = new Map<string, { count: number; expiresAt: Date }>();
+  let simulateInsertRace = true;
+  const connect = () => ({
+    collection(name: string) {
+      assert.equal(name, 'browser_security');
+      return {
+        async updateOne(filter: { _id: string; count: { $lt: number } },
+          update: { $inc: { count: number }; $setOnInsert: { expiresAt: Date } },
+          options: { upsert?: boolean }) {
+          assert.deepEqual(options, options.upsert ? { ...majority, upsert: true } : majority);
+          assert.deepEqual(filter.count, { $lt: 4 });
+          assert.deepEqual(update.$inc, { count: 1 });
+          const entry = counters.get(filter._id);
+          if (entry && entry.count < filter.count.$lt) {
+            entry.count += update.$inc.count;
+            return { matchedCount: 1 };
+          }
+          if (!options.upsert) return { matchedCount: 0 };
+          const duplicate = Object.assign(new Error('duplicate'), { code: 11000 });
+          if (entry) throw duplicate;
+          if (simulateInsertRace) {
+            // An independent writer won the insert while this instance tried to upsert.
+            simulateInsertRace = false;
+            counters.set(filter._id, { count: 1, expiresAt: update.$setOnInsert.expiresAt });
+            throw duplicate;
+          }
+          counters.set(filter._id, { count: 1, expiresAt: update.$setOnInsert.expiresAt });
+          return { upsertedCount: 1 };
+        },
+      };
+    },
+  }) as unknown as Db;
+
+  const first = connect();
+  const second = connect();
+  const claims = await Promise.all(Array.from({ length: 8 }, (_, i) =>
+    claimBrowserQuotaRefusal(i % 2 === 0 ? first : second, syntheticOwner, now)));
+  assert.equal(claims.filter(value => value === null).length, 3);
+  assert.deepEqual(claims.filter(value => value !== null), [900, 900, 900, 900, 900]);
+  assert.equal(counters.size, 1);
+  assert.deepEqual([...counters.values()], [{ count: 4, expiresAt: fromNow(30 * minute) }]);
+  assert.equal(await claimBrowserQuotaRefusal(second, syntheticOwner, fromNow(15 * minute - 1)), 1);
+  assert.equal(await claimBrowserQuotaRefusal(second, syntheticOwner, fromNow(15 * minute)), null);
+  assert.equal(await claimBrowserQuotaRefusal(first, 'other-synthetic-owner', now), null);
+  assert.equal(counters.size, 3);
 });

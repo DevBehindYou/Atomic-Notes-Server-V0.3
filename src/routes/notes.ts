@@ -15,6 +15,7 @@ import { mapConcurrent } from '../lib/concurrency.js';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import { getDb as getCentralDb } from '../db/mongo.js';
+import { claimBrowserQuotaRefusal } from '../db/browserStore.js';
 import { collections, type NoteDoc } from '../db/collections.js';
 import { requireAuth } from '../middleware/auth.js';
 import { decryptToken, encryptToken } from '../lib/crypto.js';
@@ -49,6 +50,13 @@ export const MAX_PUSH_ROWS = NOTE_LIMIT.ceiling;
 const DRIVE_CONCURRENCY = 8;
 /** Rows per pull page. All of a page's Drive reads run at once, so a page costs one Drive round trip. */
 const PULL_PAGE = 10;
+
+// Legacy rows without a fingerprint retain the identity and flag checks.
+function matchesNoteContent(note: NoteDoc, content: ReturnType<typeof migrateAtomicFile>) {
+  return content.id === note._id && content.kind === note.kind && content.pinned === note.pinned &&
+    !!content.important === !!note.important && content.encV === note.encV &&
+    (!note.contentHash || noteContentHash({ ...content, enc_v: content.encV }) === note.contentHash);
+}
 
 export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateNoteFile, deleteNoteFile, getNoteFileContent,
   forRequest: driveSession }, options: {
@@ -337,6 +345,10 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
       const activeCount = await collections.notes(db).countDocuments({ userId, deleted: false }, browserPrimary);
       if (!resumingBrowser && activeCount + incomingNewCount - undecided.filter(freesRoom).length > noteLimit) {
         if (!browserStandard) return c.json({ error: 'note_limit_reached', limit: noteLimit }, 409);
+        const retryAfter = await claimBrowserQuotaRefusal(db, userId);
+        if (retryAfter !== null) {
+          throw httpError('quota_refusal_rate_limited', 429, { retry_after_seconds: retryAfter });
+        }
         // Reserve this request ID before returning a guarantee that lets the browser replace its envelope.
         const refusal = await recordSyncQuotaRefusal(db, userId, requestId, rows, {
           limit: noteLimit, availableSlots: Math.max(0, Math.floor(noteLimit - activeCount)),
@@ -375,8 +387,14 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
 
     // Decide each note first. A conflict or a note that already holds exactly this content needs no Drive write.
     type Job = { row: (typeof rows)[number]; existing: NoteDoc | undefined; hash: string };
-    const jobs: Job[] = [];
+    const possibleWrites: Job[] = [];
+    const needsReadback: NoteDoc[] = [];
     let unchanged = 0;
+    const recordUnchanged = async (existing: NoteDoc) => {
+      unchanged++;
+      await recordSyncResult(db, operation, { id: existing._id, ok: true, version: existing.localVersion,
+        updated_at: existing.updatedAt.toISOString(), unchanged: true });
+    };
     for (const row of rows) {
       if (decided.has(row.id)) continue;
       const existing = existingOf(row);
@@ -391,12 +409,33 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
       const effectiveRow = resolveNoteImportance(row, existing);
       const hash = noteContentHash(effectiveRow);
       if (existing && existing.contentHash === hash && existing.deleted === row.deleted) {
-        unchanged++;
-        await recordSyncResult(db, operation, { id: row.id, ok: true, version: existing.localVersion, updated_at: existing.updatedAt.toISOString(), unchanged: true });
-        continue;
+        if (browserStandard && !existing.deleted) {
+          // A previous Drive write may have survived a metadata failure. The hash alone cannot
+          // confirm that a reverted browser draft is still the content stored in Drive.
+          needsReadback.push(existing);
+        } else {
+          await recordUnchanged(existing);
+          continue;
+        }
       }
-      jobs.push({ row: effectiveRow, existing, hash });
+      possibleWrites.push({ row: effectiveRow, existing, hash });
     }
+    const verified = await mapConcurrent(needsReadback, DRIVE_CONCURRENCY, async existing => {
+      try {
+        const content = migrateAtomicFile(await google.getNoteFileContent(existing.driveFileId));
+        return matchesNoteContent(existing, content) ? existing : null;
+      } catch (error) {
+        if (!isDriveNotFound(error) && !(error instanceof CorruptAtomicFileError)) throw error;
+        return null;
+      }
+    });
+    const verifiedIds = new Set<string>();
+    for (const existing of verified) {
+      if (!existing) continue;
+      await recordUnchanged(existing);
+      verifiedIds.add(existing._id);
+    }
+    const jobs = possibleWrites.filter(({ row }) => !verifiedIds.has(row.id));
 
     // Drive writes overlap; nothing is committed to MongoDB until they are all done.
     const writeToDrive = async ({ row, existing }: Job) => {
@@ -598,12 +637,10 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
           const content = migrateAtomicFile(raw);
           // Drive can change before the metadata transaction commits (or remain
           // changed after a failed commit). Never label that content with the old
-          // metadata version or advance the caller past it. Legacy rows without a
-          // fingerprint retain compatibility, with identity/flag checks only.
-          if (content.id !== m._id || content.kind !== m.kind ||
-              content.pinned !== m.pinned || !!content.important !== !!m.important || content.encV !== m.encV ||
-              (m.contentHash && noteContentHash({ ...content, enc_v: content.encV }) !== m.contentHash)) {
-            throw httpError('note_content_mismatch', 409);
+          // metadata version or advance the caller past it.
+          if (!matchesNoteContent(m, content)) {
+            throw httpError('note_content_mismatch', 409,
+              browserStandard ? { noteId: m._id, version: m.localVersion } : undefined);
           }
           return toWireRow(m, { title: content.title, body: content.body, items: content.items, payload: content.payload });
         } catch (error) {

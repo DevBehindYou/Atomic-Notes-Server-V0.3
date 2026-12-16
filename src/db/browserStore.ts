@@ -7,11 +7,14 @@ const MAJORITY = { writeConcern: { w: 'majority' as const } };
 const PRIMARY = { readPreference: 'primary' as const };
 const IDLE_MS = 30 * 60_000;
 const ABSOLUTE_MS = 12 * 60 * 60_000;
+const QUOTA_REFUSALS_PER_WINDOW = 4;
+const QUOTA_REFUSAL_WINDOW_MS = 15 * 60_000;
 
 export const randomBrowserCredential = () => randomBytes(32).toString('base64url');
 export const hashBrowserValue = (value: string) => createHash('sha256').update(value).digest('hex');
 
 type Expiring = { _id: string; expiresAt: Date };
+type QuotaRefusalWindow = Expiring & { count: number };
 type Session = Expiring & { ownerId: string; absoluteExpiresAt: Date };
 type State = Expiring & { bindingHash: string; origin: string };
 type Handoff = State & { ownerId: string };
@@ -34,6 +37,28 @@ export async function ensureBrowserIndex(db: Db) {
     { name: TTL_INDEX, expireAfterSeconds: 0, ...MAJORITY });
 }
 
+/** Reserve a slot before creating a permanent receipt. Null means the slot was reserved. */
+export async function claimBrowserQuotaRefusal(db: Db, ownerId: string, now = new Date()): Promise<number | null> {
+  const counters = db.collection<QuotaRefusalWindow>(COLLECTION);
+  const window = Math.floor(now.getTime() / QUOTA_REFUSAL_WINDOW_MS);
+  const windowEnd = (window + 1) * QUOTA_REFUSAL_WINDOW_MS;
+  const filter = {
+    _id: `quota-refusal:${hashBrowserValue(ownerId)}:${window}`,
+    count: { $lt: QUOTA_REFUSALS_PER_WINDOW },
+  };
+  // Keep an ended bucket briefly so delayed or skewed instances cannot recreate it at rollover.
+  const update = { $inc: { count: 1 }, $setOnInsert: { expiresAt: new Date(windowEnd + QUOTA_REFUSAL_WINDOW_MS) } };
+  try {
+    await counters.updateOne(filter, update, { ...MAJORITY, upsert: true });
+    return null;
+  } catch (error) {
+    if ((error as { code?: number } | null)?.code !== 11000) throw error;
+    // The bucket is at capacity or another writer created it. Retry without an insert.
+    if ((await counters.updateOne(filter, update, MAJORITY)).matchedCount === 1) return null;
+    return Math.ceil((windowEnd - now.getTime()) / 1000);
+  }
+}
+
 export function createMongoBrowserStore(db: Db): BrowserStore {
   const nonces = db.collection<Expiring>(COLLECTION);
   const states = db.collection<State>(COLLECTION);
@@ -50,9 +75,10 @@ export function createMongoBrowserStore(db: Db): BrowserStore {
       if (!indexes.some(index => index.name === '_id_' && index.key?._id === 1 && Object.keys(index.key).length === 1) ||
           !indexes.some(index => index.name === TTL_INDEX && index.expireAfterSeconds === 0 &&
             index.key?.expiresAt === 1 && Object.keys(index.key).length === 1 && !index.partialFilterExpression)) return false;
-      // A terminal refusal must still fence its request ID after space opens, even for an old envelope.
-      const receipts = await db.collection('sync_operations').listIndexes(PRIMARY).toArray();
-      return !receipts.some(index => index.expireAfterSeconds !== undefined);
+      // Both tombstones and terminal sync receipts must outlive a browser's frozen envelope.
+      const retentionIndexes = await Promise.all(['notes', 'sync_operations'].map(
+        name => db.collection(name).listIndexes(PRIMARY).toArray()));
+      return retentionIndexes.every(indexes => indexes.every(index => index.expireAfterSeconds === undefined));
     },
     async claimNonce(nonce, expiresAt) {
       try {
