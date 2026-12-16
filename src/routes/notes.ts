@@ -1,5 +1,5 @@
 import { saveNoteMetadata, saveNoteMetadataBatch, type NoteMetadataEntry } from '../lib/noteMetadata.js';
-import { finishSync, findSync, openSync, recordSyncResult, settleAbandonedSyncs, type SyncOperation } from '../lib/syncOperation.js';
+import { finishSync, findSync, openSync, recordSyncQuotaRefusal, recordSyncResult, settleAbandonedSyncs, type SyncOperation } from '../lib/syncOperation.js';
 import { currentPerf, runWithPerf, timedDrive } from '../lib/perf.js';
 import { NOTE_LIMIT, ENERGY } from '../lib/energy.js';
 import { createHash } from 'node:crypto';
@@ -276,7 +276,13 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
 
   /** The response for a closed operation, identical for the original request and every retry. */
   function pushResponse(c: Context, operation: SyncOperation) {
-    const { results, charged, refunded } = operation;
+    const { results, charged, refunded, quotaRefusal } = operation;
+    if (quotaRefusal) {
+      return c.json({
+        error: 'note_limit_reached', limit: quotaRefusal.limit,
+        ...(browserStandard ? { noRowsCommitted: true, availableSlots: quotaRefusal.availableSlots } : {}),
+      }, 409);
+    }
     // The App reads per-row results from a 502 and keeps failed notes dirty.
     if (results.some((r) => !r.ok)) return c.json({ error: 'note_sync_failed', ok: false, results, charged, refunded }, 502);
     return c.json({ ok: true, results, charged, refunded });
@@ -289,7 +295,7 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     const { rows, requestId, mode, logoutAttemptId } = z.object({ rows: z.array(remoteNoteRowSchema).max(MAX_PUSH_ROWS), requestId: z.guid(), mode: z.enum(['standard', 'instant']).default('standard'), logoutAttemptId: z.guid().optional() }).parse(await c.req.json());
     if (browserStandard && (mode !== 'standard' || logoutAttemptId)) return c.json({ error: 'standard_mode_required' }, 400);
     if (logoutAttemptId && (!logoutSync || mode !== 'instant')) return c.json({ error: 'logout_sync_unavailable' }, 409);
-    if (rows.length === 0) return c.json({ ok: true, results: [] });
+    if (!browserStandard && rows.length === 0) return c.json({ ok: true, results: [] });
     if (new Set(rows.map((row) => row.id)).size !== rows.length) {
       return c.json({ error: 'duplicate_note_ids' }, 400);
     }
@@ -297,8 +303,10 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     // current state (quota, Google tokens): those must not block recovery of a delivered sync.
     const recorded = logoutAttemptId
       ? await findLogoutBatch(db, userId, c.get('sessionToken'), logoutAttemptId, requestId, rows)
-      : await findSync(db, userId, requestId, rows, mode, browserPrimary);
+      : await findSync(db, userId, requestId, rows, mode,
+        browserStandard ? { readPreference: 'primary', readConcern: 'majority' } : undefined);
     if (recorded?.status === 'complete') return pushResponse(c, recorded);
+    if (rows.length === 0) return c.json({ ok: true, results: [] });
     if (browserStandard && rows.some(row => row.enc_v !== 0)) return c.json({ error: 'protected_note' }, 403);
 
     // One lookup serves both: reject another account's IDs before touching Drive, and find this user's existing notes.
@@ -328,11 +336,12 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
       const noteLimit = wallet?.noteLimit ?? NOTE_LIMIT.free;
       const activeCount = await collections.notes(db).countDocuments({ userId, deleted: false }, browserPrimary);
       if (!resumingBrowser && activeCount + incomingNewCount - undecided.filter(freesRoom).length > noteLimit) {
-        // The shared notes lock covers the receipt lookup and this admission check.
-        return c.json({
-          error: 'note_limit_reached', limit: noteLimit,
-          ...(browserStandard && !recorded ? { noRowsCommitted: true } : {}),
-        }, 409);
+        if (!browserStandard) return c.json({ error: 'note_limit_reached', limit: noteLimit }, 409);
+        // Reserve this request ID before returning a guarantee that lets the browser replace its envelope.
+        const refusal = await recordSyncQuotaRefusal(db, userId, requestId, rows, {
+          limit: noteLimit, availableSlots: Math.max(0, Math.floor(noteLimit - activeCount)),
+        });
+        return pushResponse(c, refusal);
       }
       // Pending browser receipts settle through the per-row admission below even
       // at the limit. Count only deletions that actually succeed as free slots.

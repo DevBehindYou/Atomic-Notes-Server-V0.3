@@ -10,10 +10,13 @@ import { httpError } from './httpError.js';
 
 /** [unchanged]: the note already held exactly this content, so nothing was written to Drive. */
 export type SyncResult = { id: string; ok: boolean; updated_at?: string; error?: string; version?: number; seq?: number; unchanged?: boolean };
+type QuotaRefusal = { limit: number; availableSlots: number };
+
 export type SyncOperation = {
   _id: string; userId: string; fingerprint: string; mode: 'standard' | 'instant'; rowIds: string[];
   charged: number; createdAt: Date; previousStandardAt: Date | null;
   status: 'pending' | 'complete'; results: SyncResult[]; refunded: number;
+  quotaRefusal?: QuotaRefusal;
 };
 export const syncOperations = (db: Db) => db.collection<SyncOperation>('sync_operations');
 
@@ -37,13 +40,25 @@ const logoutRequired = () => httpError('sync_logout_required', 409);
  * before any quota, token or ownership check that could block recovery.
  */
 export async function findSync(db: Db, userId: string, requestId: string, rows: unknown[], mode: 'standard' | 'instant',
-  options?: Pick<FindOptions, 'readPreference'>) {
+  options?: Pick<FindOptions, 'readPreference' | 'readConcern'>) {
   const previous = await syncOperations(db).findOne({ _id: operationId(userId, requestId) }, options ?? {});
   if (!previous) return null;
   if (previous.fingerprint !== fingerprintOf(rows, mode)) throw mismatch();
   if (needsRecovery(previous)) throw recoveryRequired();
   if (needsLogout(previous)) throw logoutRequired();
   return previous;
+}
+
+/** The caller holds the notes lock and has confirmed that this request ID is unused. */
+export async function recordSyncQuotaRefusal(db: Db, userId: string, requestId: string, rows: { id: string }[],
+  quotaRefusal: QuotaRefusal) {
+  const operation: SyncOperation = {
+    _id: operationId(userId, requestId), userId, mode: 'standard', fingerprint: fingerprintOf(rows, 'standard'),
+    rowIds: rows.map(row => row.id), status: 'complete', createdAt: new Date(), previousStandardAt: null,
+    results: [], charged: 0, refunded: 0, quotaRefusal,
+  };
+  await syncOperations(db).insertOne(operation, { writeConcern: { w: 'majority' } });
+  return operation;
 }
 
 /**

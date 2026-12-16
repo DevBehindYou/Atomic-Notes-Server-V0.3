@@ -12,16 +12,17 @@ const majority = { writeConcern: { w: 'majority' } };
 
 function fixture() {
   let indexes: object[] = [{ name: '_id_', key: { _id: 1 } }, ttl];
+  let receiptIndexes: object[] = [{ name: '_id_', key: { _id: 1 } }];
   const calls: unknown[][] = [];
   const inserted = new Set<string>();
   const db = {
     collection(name: string) {
-      assert.equal(name, 'browser_security');
+      assert.ok(name === 'browser_security' || name === 'sync_operations');
       return {
         async createIndex(...args: unknown[]) { calls.push(['createIndex', ...args]); },
         listIndexes: (...args: unknown[]) => {
           calls.push(['listIndexes', ...args]);
-          return { toArray: async () => indexes };
+          return { toArray: async () => name === 'sync_operations' ? receiptIndexes : indexes };
         },
         async insertOne(doc: { _id: string }, options: unknown) {
           calls.push(['insertOne', doc, options]);
@@ -35,7 +36,8 @@ function fixture() {
       };
     },
   } as unknown as Db;
-  return { db, store: createMongoBrowserStore(db), calls, setIndexes: (values: object[]) => { indexes = values; } };
+  return { db, store: createMongoBrowserStore(db), calls, setIndexes: (values: object[]) => { indexes = values; },
+    setReceiptIndexes: (values: object[]) => { receiptIndexes = values; } };
 }
 
 test('storage readiness requires a full expiry TTL index and the built-in unique ID index', async () => {
@@ -52,6 +54,9 @@ test('storage readiness requires a full expiry TTL index and the built-in unique
     f.setIndexes([{ name: '_id_', key: { _id: 1 } }, index]);
     assert.equal(await f.store.ready(), false);
   }
+  f.setReceiptIndexes([{ name: 'createdAt_1', key: { createdAt: 1 }, expireAfterSeconds: 2_592_000 }]);
+  assert.equal(await f.store.ready(), false);
+  f.setReceiptIndexes([{ name: '_id_', key: { _id: 1 } }]);
   f.setIndexes([ttl]);
   assert.equal(await f.store.ready(), false);
 });

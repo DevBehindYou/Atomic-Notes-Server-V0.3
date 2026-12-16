@@ -47,9 +47,12 @@ export function createMongoBrowserStore(db: Db): BrowserStore {
   return {
     async ready() {
       const indexes = await nonces.listIndexes(PRIMARY).toArray();
-      return indexes.some(index => index.name === '_id_' && index.key?._id === 1 && Object.keys(index.key).length === 1) &&
-        indexes.some(index => index.name === TTL_INDEX && index.expireAfterSeconds === 0 &&
-          index.key?.expiresAt === 1 && Object.keys(index.key).length === 1 && !index.partialFilterExpression);
+      if (!indexes.some(index => index.name === '_id_' && index.key?._id === 1 && Object.keys(index.key).length === 1) ||
+          !indexes.some(index => index.name === TTL_INDEX && index.expireAfterSeconds === 0 &&
+            index.key?.expiresAt === 1 && Object.keys(index.key).length === 1 && !index.partialFilterExpression)) return false;
+      // A terminal refusal must still fence its request ID after space opens, even for an old envelope.
+      const receipts = await db.collection('sync_operations').listIndexes(PRIMARY).toArray();
+      return !receipts.some(index => index.expireAfterSeconds !== undefined);
     },
     async claimNonce(nonce, expiresAt) {
       try {

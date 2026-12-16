@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { Hono } from 'hono';
-import type { Db } from 'mongodb';
+import { MongoClient, type AnyBulkWriteOperation, type ClientSession, type Db } from 'mongodb';
+import type { NoteDoc } from '../src/db/collections.js';
 import type { SyncOperation } from '../src/lib/syncOperation.js';
 import type { BrowserStore } from '../src/db/browserStore.js';
 
@@ -53,6 +54,13 @@ function fixture() {
     contentHash: noteContentHash(plainRow(plainId)), ...dates };
   const operations = new Map<string, SyncOperation>();
   let noteCount = 0;
+  let lockHeld = false;
+  let allowDriveWrites = false;
+  let standardDebits = 0;
+  let rejectRefusalWrite = false;
+  let sequence = 4;
+  const savedNotes: NoteDoc[] = [];
+  const driveWrites: string[] = [];
   let lastStandardSyncAt: Date | null = null;
   let includePlain = false;
   const driveReads: string[] = [];
@@ -106,7 +114,11 @@ function fixture() {
       return owner;
     },
     drive: {
-      createNoteFile: async () => { assert.fail('unexpected Drive create'); },
+      createNoteFile: async (_access, _refresh, _parent, name) => {
+        assert.ok(allowDriveWrites && lockHeld);
+        driveWrites.push(name);
+        return { id: 'synthetic-drive-file-' + driveWrites.length };
+      },
       updateNoteFile: async () => { assert.fail('unexpected Drive update'); },
       deleteNoteFile: async () => { assert.fail('unexpected Drive delete'); },
       getNoteFileContent: async (_access, _refresh, id) => {
@@ -120,12 +132,25 @@ function fixture() {
       collection(name: string) {
         dbCalls.push(name);
         if (name === 'operation_locks') return {
-          updateOne: async () => ({ upsertedCount: 1 }), deleteOne: async () => ({ deletedCount: 1 }),
+          updateOne: async () => {
+            assert.equal(lockHeld, false);
+            lockHeld = true;
+            return { upsertedCount: 1 };
+          },
+          deleteOne: async () => {
+            assert.equal(lockHeld, true);
+            lockHeld = false;
+            return { deletedCount: 1 };
+          },
         };
         if (name === 'sync_counters') return {
           findOne: async (filter: unknown) => {
             assert.deepEqual(filter, { _id: owner });
-            return { value: 4 };
+            return { value: sequence };
+          },
+          findOneAndUpdate: async (_filter: unknown, update: { $inc: { value: number } }) => {
+            sequence += update.$inc.value;
+            return { value: sequence };
           },
         };
         if (name === 'google_accounts') return {
@@ -137,23 +162,52 @@ function fixture() {
           },
         };
         if (name === 'atomic_users') return {
-          findOne: async () => ({ lastStandardSyncAt, lastDailyGrantAt: new Date(), noteLimit: 2 }),
+          findOne: async () => ({ _id: owner, lastStandardSyncAt, lastDailyGrantAt: new Date(), noteLimit: 2,
+            energy: 10, coins: 0 }),
+          updateOne: async () => { standardDebits++; },
         };
+        if (name === 'energy_ledger') return { insertOne: async () => ({ acknowledged: true }) };
         if (name === 'logs') return { insertOne: async () => ({ acknowledged: true }) };
         if (name === 'sync_operations') return {
-          findOne: async (filter: { _id: string }) => operations.get(filter._id) ?? null,
+          findOne: async (filter: { _id: string }, options?: { readConcern?: string }) => {
+            if (options?.readConcern) assert.equal(options.readConcern, 'majority');
+            return operations.has(filter._id) ? structuredClone(operations.get(filter._id)!) : null;
+          },
           find: () => ({ toArray: async () => [] }),
-          updateOne: async (filter: { _id: string }, update: { $push?: { results: SyncOperation['results'][number] };
+          insertOne: async (operation: SyncOperation, options: unknown) => {
+            assert.equal(lockHeld, true);
+            if (operation.quotaRefusal) {
+              assert.deepEqual(options, { writeConcern: { w: 'majority' } });
+              if (rejectRefusalWrite) throw new Error('synthetic quota receipt write failure');
+            }
+            assert.equal(operations.has(operation._id), false);
+            operations.set(operation._id, structuredClone(operation));
+          },
+          updateOne: async (filter: { _id: string }, update: { $push?: {
+            results: SyncOperation['results'][number] | { $each: SyncOperation['results'] } };
             $set?: Pick<SyncOperation, 'results' | 'status' | 'refunded'> }) => {
             const operation = operations.get(filter._id);
             assert.ok(operation && operation.status === 'pending');
-            if (update.$push) operation.results.push(update.$push.results);
+            if (update.$push) {
+              const { results } = update.$push;
+              operation.results.push(...('$each' in results ? results.$each : [results]));
+            }
             if (update.$set) Object.assign(operation, update.$set);
             return { matchedCount: 1 };
           },
         };
         assert.equal(name, 'notes');
         return {
+          bulkWrite: async (operations: AnyBulkWriteOperation<NoteDoc>[]) => {
+            for (const operation of operations) {
+              assert.ok('insertOne' in operation);
+              const document = operation.insertOne.document;
+              assert.equal(typeof document._id, 'string');
+              assert.ok(document._id);
+              savedNotes.push({ ...document, _id: document._id });
+              noteCount++;
+            }
+          },
           countDocuments: async (filter: unknown) => {
             assert.deepEqual(filter, { userId: owner, deleted: false });
             return noteCount;
@@ -161,7 +215,7 @@ function fixture() {
           find(filter: Record<string, unknown>) {
             if (filter._id) {
               const ids = (filter._id as { $in: string[] }).$in;
-              return { toArray: async () => [protectedDoc, plainDoc].filter(doc => ids.includes(doc._id)) };
+              return { toArray: async () => [protectedDoc, plainDoc, ...savedNotes].filter(doc => ids.includes(doc._id)) };
             }
             assert.equal(filter.userId, owner);
             assert.equal(filter.encV, undefined);
@@ -224,6 +278,10 @@ function fixture() {
   }
   return { app, signed, login, callback, establishSession, exchanges, dbCalls, protectedId, plainId, driveReads,
     seedReceipt, includePlain: () => { includePlain = true; }, useQuota: () => { noteCount = 2; },
+    setNoteCount: (count: number) => { noteCount = count; },
+    enableDriveWrites: () => { allowDriveWrites = true; },
+    refuseWithoutStorage: () => { rejectRefusalWrite = true; },
+    proof: (id: string) => ({ operation: operations.get(owner + ':' + id), driveWrites, savedNotes, standardDebits }),
     startCooldown: () => { lastStandardSyncAt = new Date(); },
     setClock: (time: number) => { clock = time; }, advance: (ms: number) => { clock += ms; }, removeIndexes: () => { indexed = false; } };
 }
@@ -417,7 +475,7 @@ test('only a fresh quota refusal proves no rows committed; cooldown preserves th
   f.useQuota();
   const refusal = await push(randomUUID());
   assert.equal(refusal.status, 409);
-  assert.deepEqual(await refusal.json(), { error: 'note_limit_reached', limit: 2, noRowsCommitted: true });
+  assert.deepEqual(await refusal.json(), { error: 'note_limit_reached', limit: 2, noRowsCommitted: true, availableSlots: 0 });
   const pendingId = randomUUID();
   const committed = { id: f.plainId, ok: true, version: 2 };
   const rows = [plainRow(f.plainId), row];
@@ -434,4 +492,71 @@ test('only a fresh quota refusal proves no rows committed; cooldown preserves th
     body: JSON.stringify({ requestId: randomUUID(), rows: [row] }) });
   assert.equal(mobile.status, 409);
   assert.deepEqual(await mobile.json(), { error: 'note_limit_reached', limit: 2 });
+});
+
+test('a quota refusal survives newly available space, and a new ID can commit the same rows', async t => {
+  t.mock.method(MongoClient.prototype, 'connect', async function (this: MongoClient) { return this; });
+  t.mock.method(MongoClient.prototype, 'startSession', () => {
+    const session = { withTransaction: async (run: (session: ClientSession) => Promise<unknown>) => run(session as ClientSession),
+      inTransaction: () => true, endSession: async () => {} };
+    return session;
+  });
+
+  const f = fixture();
+  const token = await f.establishSession();
+  const rows = [plainRow(randomUUID()), plainRow(randomUUID())];
+  const refusedId = randomUUID();
+  const push = (requestId: string, batch = rows) => f.app.request(f.signed('/notes/push?owner=' + owner, 'POST', {
+    token, body: JSON.stringify({ requestId, rows: batch }),
+  }));
+
+  // Only one of two new drafts fits. The frozen ID must remain refused when both fit.
+  f.setNoteCount(1);
+  const first = await push(refusedId);
+  const refusal = { error: 'note_limit_reached', limit: 2, availableSlots: 1, noRowsCommitted: true };
+  assert.equal(first.status, 409);
+  assert.deepEqual(await first.json(), refusal);
+  const proof = f.proof(refusedId);
+  assert.equal(proof.operation?.status, 'complete');
+  assert.equal(proof.operation?.fingerprint, fingerprintOf(rows, 'standard'));
+  assert.equal(proof.operation?.charged, 0);
+  assert.deepEqual(proof.operation?.results, []);
+  assert.equal(proof.standardDebits, 0);
+  assert.equal(proof.driveWrites.length, 0);
+
+  f.setNoteCount(0);
+  f.enableDriveWrites();
+  const replay = await push(refusedId);
+  assert.equal(replay.status, 409);
+  assert.deepEqual(await replay.json(), refusal);
+  const collision = await push(refusedId, rows.slice(0, 1));
+  assert.equal(collision.status, 409);
+  assert.deepEqual(await collision.json(), { error: 'sync_request_mismatch' });
+  assert.equal(f.proof(refusedId).standardDebits, 0);
+  assert.equal(f.proof(refusedId).driveWrites.length, 0);
+
+  const admittedId = randomUUID();
+  const admitted = await push(admittedId);
+  assert.equal(admitted.status, 200);
+  assert.deepEqual(f.proof(admittedId).savedNotes.map(note => note._id), rows.map(row => row.id));
+  assert.equal(f.proof(admittedId).driveWrites.length, 2);
+  assert.equal(f.proof(admittedId).standardDebits, 1);
+  assert.equal(f.proof(admittedId).operation?.status, 'complete');
+  assert.deepEqual(await (await push(refusedId)).json(), refusal);
+});
+
+test('a failed quota receipt write emits no terminal guarantee', async () => {
+  const f = fixture();
+  const token = await f.establishSession();
+  const id = randomUUID();
+  f.useQuota();
+  f.refuseWithoutStorage();
+  const response = await f.app.request(f.signed('/notes/push?owner=' + owner, 'POST', {
+    token, body: JSON.stringify({ requestId: id, rows: [plainRow(randomUUID())] }),
+  }));
+  assert.equal(response.status, 500);
+  assert.deepEqual(await response.json(), { error: 'internal_error' });
+  assert.equal(f.proof(id).operation, undefined);
+  assert.equal(f.proof(id).standardDebits, 0);
+  assert.deepEqual(f.proof(id).driveWrites, []);
 });
