@@ -11,11 +11,10 @@ const NONCE = /^[a-f0-9]{32}$/;
 const TIMESTAMP = /^(0|[1-9][0-9]{0,15})$/;
 
 export type BrowserConfig = {
-  origin: string; key: Buffer; clientId: string; redirectUri: string; pilotEmailDigest?: string;
+  origin: string; key: Buffer; clientId: string; redirectUri: string; pilotEmailDigest: string;
 };
 
 export function allowsBrowserIdentity(config: BrowserConfig, email: string): boolean {
-  if (config.pilotEmailDigest === undefined) return true;
   const digest = createHash('sha256').update(email.toLowerCase()).digest();
   return timingSafeEqual(digest, Buffer.from(config.pilotEmailDigest, 'hex'));
 }
@@ -23,7 +22,7 @@ export function allowsBrowserIdentity(config: BrowserConfig, email: string): boo
 export function readBrowserConfig(env: NodeJS.ProcessEnv = process.env): BrowserConfig | null {
   if (env.ATOMIC_BROWSER_ENABLED !== 'true' || !HEX_KEY.test(env.ATOMIC_BROWSER_DELEGATION_KEY ?? '')) return null;
   const pilotEmailDigest = env.ATOMIC_BROWSER_PILOT_EMAIL_SHA256;
-  if (pilotEmailDigest !== undefined && !HEX_KEY.test(pilotEmailDigest)) return null;
+  if (!pilotEmailDigest || !HEX_KEY.test(pilotEmailDigest)) return null;
   if (getEnvIssues(env).some(issue => issue.name !== 'ADMIN_API_KEY')) return null;
   try {
     const origin = new URL(env.ATOMIC_BROWSER_ORIGIN ?? '');
@@ -33,7 +32,7 @@ export function readBrowserConfig(env: NodeJS.ProcessEnv = process.env): Browser
     return {
       origin: origin.origin, key: Buffer.from(env.ATOMIC_BROWSER_DELEGATION_KEY!, 'hex'),
       clientId: env.GOOGLE_CLIENT_ID!, redirectUri: env.GOOGLE_REDIRECT_URI!,
-      ...(pilotEmailDigest === undefined ? {} : { pilotEmailDigest }),
+      pilotEmailDigest,
     };
   } catch {
     return null;
