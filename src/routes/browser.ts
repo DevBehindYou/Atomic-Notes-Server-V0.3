@@ -2,7 +2,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { createMongoBrowserStore, randomBrowserCredential, type BrowserStore } from '../db/browserStore.js';
 import { getDb } from '../db/mongo.js';
-import { BROWSER_CREDENTIAL, BROWSER_OWNER, DELEGATION_WINDOW_MS, delegationHeaders, readBrowserConfig,
+import { BROWSER_CREDENTIAL, BROWSER_OWNER, DELEGATION_WINDOW_MS, allowsBrowserIdentity, delegationHeaders, readBrowserConfig,
   readDelegatedBody, verifyDelegation, type BrowserConfig } from '../lib/browserDelegation.js';
 import { completeGoogleAccount } from '../lib/googleLogin.js';
 import { getBrowserAuthUrl, getOAuthClient } from '../lib/googleOAuth.js';
@@ -228,14 +228,18 @@ export function createBrowserIntegration({
   };
 }
 
+const browserConfig = readBrowserConfig();
 export const browserIntegration = createBrowserIntegration({
-  config: readBrowserConfig(),
+  config: browserConfig,
   getStore: async () => createMongoBrowserStore(await getDb()),
   googleAuthUrl: getBrowserAuthUrl,
   async googleOwner(code, codeVerifier) {
     const client = getOAuthClient();
     const { tokens } = await client.getToken({ code, codeVerifier });
-    const account = await completeGoogleAccount(await getDb(), client, tokens, async user => ({ ownerId: user.id }));
+    if (!browserConfig) return null;
+    const account = await completeGoogleAccount(await getDb(), client, tokens,
+      async user => ({ ownerId: user.id }), undefined, undefined,
+      email => allowsBrowserIdentity(browserConfig, email));
     return 'error' in account ? null : account.ownerId;
   },
 });

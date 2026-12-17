@@ -172,3 +172,32 @@ test('an unreachable certificate endpoint stays a server failure, not an invalid
   assert.equal(logged.includes(idToken), false);
   assert.deepEqual(calls, { database: 0, drive: 0, profile: 0 });
 });
+
+
+test('the pilot allowlist checks Google-verified email before any account or Drive access', async () => {
+  const { completeGoogleAccount } = await import('../src/lib/googleLogin.js');
+  const { allowsBrowserIdentity } = await import('../src/lib/browserDelegation.js');
+  const { createHash } = await import('node:crypto');
+  const pilotEmailDigest = createHash('sha256').update(email).digest('hex');
+  const config = { origin: 'https://pilot.example.invalid', key: Buffer.alloc(32), clientId,
+    redirectUri: 'https://server.example.invalid/api/auth/callback', pilotEmailDigest };
+  const forbidden = (address: string) => signedIdToken({ ...claims, email: address });
+  const check = async (id_token: string) => {
+    let checked = false;
+    const db = new Proxy({} as Db, { get() {
+      assert.equal(checked, true);
+      throw new Error('would consult account storage');
+    } });
+    return completeGoogleAccount(db, primedVerifier(),
+      { access_token: 'synthetic-access', id_token, scope: driveFile },
+      async () => assert.fail('Unexpected session issuance'),
+      async () => assert.fail('Unexpected Drive folder provisioning'), undefined,
+      address => {
+        checked = true;
+        return allowsBrowserIdentity(config, address);
+      });
+  };
+  assert.deepEqual(await check(forbidden('another.person@example.invalid')),
+    { error: 'browser_pilot_account_required' });
+  await assert.rejects(check(forbidden(email.toUpperCase())), /would consult account storage/);
+});

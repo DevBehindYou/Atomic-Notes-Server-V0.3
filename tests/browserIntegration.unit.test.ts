@@ -27,6 +27,7 @@ const key = randomBytes(32);
 const config = {
   key, origin: 'https://browser.example', clientId: 'synthetic-client',
   redirectUri: 'https://central.example/api/auth/callback',
+  pilotEmailDigest: '1'.repeat(64),
 };
 const prefix = 'https://central.example/api/browser';
 const emptyPush = JSON.stringify({ rows: [], requestId: randomUUID() });
@@ -336,11 +337,16 @@ test('browser routes are absent by default and configuration accepts only the ga
   const env = {
     ATOMIC_BROWSER_ENABLED: 'true', ATOMIC_BROWSER_ORIGIN: config.origin,
     ATOMIC_BROWSER_DELEGATION_KEY: key.toString('hex'), MONGODB_URI: process.env.MONGODB_URI,
+    ATOMIC_BROWSER_PILOT_EMAIL_SHA256: config.pilotEmailDigest,
     TOKEN_ENCRYPTION_KEY: Buffer.alloc(32).toString('base64'),
     GOOGLE_CLIENT_ID: config.clientId, GOOGLE_CLIENT_SECRET: 'synthetic-client-secret',
     GOOGLE_REDIRECT_URI: config.redirectUri,
   };
   assert.deepEqual(readBrowserConfig(env), config);
+  assert.equal(readBrowserConfig({ ...env, ATOMIC_BROWSER_PILOT_EMAIL_SHA256: 'invalid' }), null);
+  assert.equal(readBrowserConfig({ ...env, ATOMIC_BROWSER_PILOT_EMAIL_SHA256: undefined }), null);
+  assert.equal(readBrowserConfig({ ...env, ATOMIC_BROWSER_PILOT_EMAIL_SHA256: '1'.repeat(64) })?.pilotEmailDigest,
+    '1'.repeat(64));
   for (const bad of [
     { ATOMIC_BROWSER_ENABLED: 'false' }, { ATOMIC_BROWSER_DELEGATION_KEY: 'bad' },
     { ATOMIC_BROWSER_ORIGIN: 'http://browser.example' }, { ATOMIC_BROWSER_ORIGIN: config.origin + '/' },
