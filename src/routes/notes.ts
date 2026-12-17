@@ -1,5 +1,5 @@
 import { saveNoteMetadata, saveNoteMetadataBatch, type NoteMetadataEntry } from '../lib/noteMetadata.js';
-import { finishSync, findSync, openSync, recordSyncResult, settleAbandonedSyncs, type SyncOperation } from '../lib/syncOperation.js';
+import { finishSync, findSync, openSync, recordSyncQuotaRefusal, recordSyncResult, settleAbandonedSyncs, type SyncOperation } from '../lib/syncOperation.js';
 import { currentPerf, runWithPerf, timedDrive } from '../lib/perf.js';
 import { NOTE_LIMIT, ENERGY } from '../lib/energy.js';
 import { createHash } from 'node:crypto';
@@ -12,9 +12,10 @@ import { noteContentHash, resolveNoteImportance } from '../lib/contentHash.js';
 import { acquireOperationLock } from '../lib/operationLock.js';
 import { remoteNoteRowSchema } from '../types/noteWire.js';
 import { mapConcurrent } from '../lib/concurrency.js';
-import { Hono, type Context } from 'hono';
+import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
-import { getDb } from '../db/mongo.js';
+import { getDb as getCentralDb } from '../db/mongo.js';
+import { claimBrowserQuotaRefusal } from '../db/browserStore.js';
 import { collections, type NoteDoc } from '../db/collections.js';
 import { requireAuth } from '../middleware/auth.js';
 import { decryptToken, encryptToken } from '../lib/crypto.js';
@@ -50,8 +51,22 @@ const DRIVE_CONCURRENCY = 8;
 /** Rows per pull page. All of a page's Drive reads run at once, so a page costs one Drive round trip. */
 const PULL_PAGE = 10;
 
+// Legacy rows without a fingerprint retain the identity and flag checks.
+function matchesNoteContent(note: NoteDoc, content: ReturnType<typeof migrateAtomicFile>) {
+  return content.id === note._id && content.kind === note.kind && content.pinned === note.pinned &&
+    !!content.important === !!note.important && content.encV === note.encV &&
+    (!note.contentHash || noteContentHash({ ...content, enc_v: content.encV }) === note.contentHash);
+}
+
 export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateNoteFile, deleteNoteFile, getNoteFileContent,
-  forRequest: driveSession }, options: { logoutSync?: boolean } = {}) {
+  forRequest: driveSession }, options: {
+    logoutSync?: boolean;
+    auth?: MiddlewareHandler;
+    browserStandard?: boolean;
+    getDb?: typeof getCentralDb;
+  } = {}) {
+  const { browserStandard = false, auth = requireAuth, getDb = getCentralDb } = options;
+  const browserPrimary = browserStandard ? { readPreference: 'primary' as const } : undefined;
   // Rollout is disabled until Server/App acceptance and deployment approval.
   const logoutSync = options.logoutSync ?? logoutSyncFromEnv();
   /**
@@ -98,7 +113,7 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
       return c.json({ ok: true, attemptId: result.attemptId, state: result.state });
     } finally { await release(); }
   });
-  notesRoute.use('*', requireAuth);
+  notesRoute.use('*', auth);
   // Advisory reads must precede legacy write-lock/reconciliation middleware.
   // No abandoned operation is settled, no wallet initialized, no session touched.
   notesRoute.post('/logout-attempt/recovery-status', async c => {
@@ -269,7 +284,13 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
 
   /** The response for a closed operation, identical for the original request and every retry. */
   function pushResponse(c: Context, operation: SyncOperation) {
-    const { results, charged, refunded } = operation;
+    const { results, charged, refunded, quotaRefusal } = operation;
+    if (quotaRefusal) {
+      return c.json({
+        error: 'note_limit_reached', limit: quotaRefusal.limit,
+        ...(browserStandard ? { noRowsCommitted: true, availableSlots: quotaRefusal.availableSlots } : {}),
+      }, 409);
+    }
     // The App reads per-row results from a 502 and keeps failed notes dirty.
     if (results.some((r) => !r.ok)) return c.json({ error: 'note_sync_failed', ok: false, results, charged, refunded }, 502);
     return c.json({ ok: true, results, charged, refunded });
@@ -280,8 +301,9 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     const userId = c.get('userId') as string;
     const db = await getDb();
     const { rows, requestId, mode, logoutAttemptId } = z.object({ rows: z.array(remoteNoteRowSchema).max(MAX_PUSH_ROWS), requestId: z.guid(), mode: z.enum(['standard', 'instant']).default('standard'), logoutAttemptId: z.guid().optional() }).parse(await c.req.json());
+    if (browserStandard && (mode !== 'standard' || logoutAttemptId)) return c.json({ error: 'standard_mode_required' }, 400);
     if (logoutAttemptId && (!logoutSync || mode !== 'instant')) return c.json({ error: 'logout_sync_unavailable' }, 409);
-    if (rows.length === 0) return c.json({ ok: true, results: [] });
+    if (!browserStandard && rows.length === 0) return c.json({ ok: true, results: [] });
     if (new Set(rows.map((row) => row.id)).size !== rows.length) {
       return c.json({ error: 'duplicate_note_ids' }, 400);
     }
@@ -289,30 +311,52 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     // current state (quota, Google tokens): those must not block recovery of a delivered sync.
     const recorded = logoutAttemptId
       ? await findLogoutBatch(db, userId, c.get('sessionToken'), logoutAttemptId, requestId, rows)
-      : await findSync(db, userId, requestId, rows, mode);
+      : await findSync(db, userId, requestId, rows, mode,
+        browserStandard ? { readPreference: 'primary', readConcern: 'majority' } : undefined);
     if (recorded?.status === 'complete') return pushResponse(c, recorded);
+    if (rows.length === 0) return c.json({ ok: true, results: [] });
+    if (browserStandard && rows.some(row => row.enc_v !== 0)) return c.json({ error: 'protected_note' }, 403);
 
     // One lookup serves both: reject another account's IDs before touching Drive, and find this user's existing notes.
-    const found = await collections.notes(db).find({ _id: { $in: rows.map((r) => r.id) } }).toArray();
+    const found = await collections.notes(db).find({ _id: { $in: rows.map(row => row.id) } }, browserPrimary).toArray();
     if (found.some((doc) => doc.userId !== userId)) return c.json({ error: 'note_id_conflict' }, 409);
     const existingById = new Map(found.map((d) => [d._id, d]));
 
     // A batch may delete a note and add one at the limit. Only deletions that will really happen make room:
     // a stale delete (a version conflict) frees nothing, or it could be used to add notes beyond the limit.
     const existingOf = (r: { id: string }) => existingById.get(r.id);
-    const addsNote = (r: (typeof rows)[number]) => !r.deleted && (!existingOf(r) || existingOf(r)!.deleted);
-    const freesRoom = (r: (typeof rows)[number]) => r.deleted && !!existingOf(r) && !existingOf(r)!.deleted && r.base_version === existingOf(r)!.localVersion;
-    const incomingNewCount = rows.filter(addsNote).length;
+    const protectedRow = (existing: NoteDoc | undefined) => browserStandard && existing !== undefined && existing.encV !== 0;
+    const addsNote = (r: (typeof rows)[number]) => {
+      const existing = existingOf(r);
+      return !r.deleted && !protectedRow(existing) && (!existing || existing.deleted);
+    };
+    const freesRoom = (r: (typeof rows)[number]) => {
+      const existing = existingOf(r);
+      return r.deleted && existing && !protectedRow(existing) && !existing.deleted && r.base_version === existing.localVersion;
+    };
+    const resumingBrowser = browserStandard && recorded?.status === 'pending';
+    const alreadyDecided = new Set(resumingBrowser ? recorded.results.map(result => result.id) : []);
+    const undecided = rows.filter(row => !alreadyDecided.has(row.id));
+    const incomingNewCount = undecided.filter(addsNote).length;
     let availableSlots = Number.POSITIVE_INFINITY;
     if (incomingNewCount > 0) {
-      const wallet = await collections.atomicUsers(db).findOne({ _id: userId });
+      const wallet = await collections.atomicUsers(db).findOne({ _id: userId }, browserPrimary);
       const noteLimit = wallet?.noteLimit ?? NOTE_LIMIT.free;
-      const activeCount = await collections.notes(db).countDocuments({ userId, deleted: false });
-      if (activeCount + incomingNewCount - rows.filter(freesRoom).length > noteLimit) {
-        return c.json({ error: 'note_limit_reached', limit: noteLimit }, 409);
+      const activeCount = await collections.notes(db).countDocuments({ userId, deleted: false }, browserPrimary);
+      if (!resumingBrowser && activeCount + incomingNewCount - undecided.filter(freesRoom).length > noteLimit) {
+        if (!browserStandard) return c.json({ error: 'note_limit_reached', limit: noteLimit }, 409);
+        const retryAfter = await claimBrowserQuotaRefusal(db, userId);
+        if (retryAfter !== null) {
+          throw httpError('quota_refusal_rate_limited', 429, { retry_after_seconds: retryAfter });
+        }
+        // Reserve this request ID before returning a guarantee that lets the browser replace its envelope.
+        const refusal = await recordSyncQuotaRefusal(db, userId, requestId, rows, {
+          limit: noteLimit, availableSlots: Math.max(0, Math.floor(noteLimit - activeCount)),
+        });
+        return pushResponse(c, refusal);
       }
-      // The optimistic preflight permits replacement batches. Actual admission below
-      // may credit only deletions whose Drive operation succeeded.
+      // Pending browser receipts settle through the per-row admission below even
+      // at the limit. Count only deletions that actually succeed as free slots.
       availableSlots = noteLimit - activeCount;
     }
 
@@ -343,11 +387,21 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
 
     // Decide each note first. A conflict or a note that already holds exactly this content needs no Drive write.
     type Job = { row: (typeof rows)[number]; existing: NoteDoc | undefined; hash: string };
-    const jobs: Job[] = [];
+    const possibleWrites: Job[] = [];
+    const needsReadback: NoteDoc[] = [];
     let unchanged = 0;
+    const recordUnchanged = async (existing: NoteDoc) => {
+      unchanged++;
+      await recordSyncResult(db, operation, { id: existing._id, ok: true, version: existing.localVersion,
+        updated_at: existing.updatedAt.toISOString(), unchanged: true });
+    };
     for (const row of rows) {
       if (decided.has(row.id)) continue;
       const existing = existingOf(row);
+      if (existing && protectedRow(existing)) {
+        await recordSyncResult(db, operation, { id: row.id, ok: false, error: 'note_protected', version: existing.localVersion });
+        continue;
+      }
       if (existing && row.base_version !== existing.localVersion) {
         await recordSyncResult(db, operation, { id: row.id, ok: false, error: 'note_conflict', version: existing.localVersion });
         continue;
@@ -355,12 +409,33 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
       const effectiveRow = resolveNoteImportance(row, existing);
       const hash = noteContentHash(effectiveRow);
       if (existing && existing.contentHash === hash && existing.deleted === row.deleted) {
-        unchanged++;
-        await recordSyncResult(db, operation, { id: row.id, ok: true, version: existing.localVersion, updated_at: existing.updatedAt.toISOString(), unchanged: true });
-        continue;
+        if (browserStandard && !existing.deleted) {
+          // A previous Drive write may have survived a metadata failure. The hash alone cannot
+          // confirm that a reverted browser draft is still the content stored in Drive.
+          needsReadback.push(existing);
+        } else {
+          await recordUnchanged(existing);
+          continue;
+        }
       }
-      jobs.push({ row: effectiveRow, existing, hash });
+      possibleWrites.push({ row: effectiveRow, existing, hash });
     }
+    const verified = await mapConcurrent(needsReadback, DRIVE_CONCURRENCY, async existing => {
+      try {
+        const content = migrateAtomicFile(await google.getNoteFileContent(existing.driveFileId));
+        return matchesNoteContent(existing, content) ? existing : null;
+      } catch (error) {
+        if (!isDriveNotFound(error) && !(error instanceof CorruptAtomicFileError)) throw error;
+        return null;
+      }
+    });
+    const verifiedIds = new Set<string>();
+    for (const existing of verified) {
+      if (!existing) continue;
+      await recordUnchanged(existing);
+      verifiedIds.add(existing._id);
+    }
+    const jobs = possibleWrites.filter(({ row }) => !verifiedIds.has(row.id));
 
     // Drive writes overlap; nothing is committed to MongoDB until they are all done.
     const writeToDrive = async ({ row, existing }: Job) => {
@@ -462,7 +537,7 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
       const { row, existing, hash } = jobs[i];
       const w = written[i];
       if (!w.ok) {
-        console.error('note_write_failed', row.id, w.error instanceof Error ? w.error.message : 'unknown');
+        if (!browserStandard) console.error('note_write_failed', row.id, w.error instanceof Error ? w.error.message : 'unknown');
         await recordSyncResult(db, operation, { id: row.id, ok: false, error: 'note_write_failed' });
         continue;
       }
@@ -490,14 +565,14 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
       try {
         const { notFound } = await saveNoteMetadataBatch(db, userId, entries, operation._id);
         for (const id of notFound) {
-          console.error('note_write_failed', id, 'note_not_found');
+          if (!browserStandard) console.error('note_write_failed', id, 'note_not_found');
           await recordSyncResult(db, operation, { id, ok: false, error: 'note_write_failed' });
         }
       } catch (e) {
         // The whole batch's transaction rolled back: nothing in it committed.
         const message = e instanceof Error ? e.message : 'unknown';
         for (const entry of entries) {
-          console.error('note_write_failed', entry.id, message);
+          if (!browserStandard) console.error('note_write_failed', entry.id, message);
           await recordSyncResult(db, operation, { id: entry.id, ok: false, error: 'note_write_failed' });
         }
       }
@@ -520,7 +595,7 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     const since = c.req.query('since');
     const afterValue = c.req.query('after');
     const after = afterValue === undefined ? null : z.coerce.number().refine(Number.isInteger).nonnegative().parse(afterValue);
-    const encOnly = c.req.query('encOnly') === 'true';
+    const encOnly = !browserStandard && c.req.query('encOnly') === 'true';
 
     if (after === null && since && !Number.isFinite(new Date(since).getTime())) return c.json({ error: 'invalid_since' }, 400);
 
@@ -528,7 +603,7 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     // one is issued (writes are serialized per user), so everything at or below the counter is visible and
     // a write that lands during this request is picked up by the next pull. No lock is needed.
     const cursor = new Date().toISOString();
-    const latest = await db.collection<{ _id: string; value: number }>('sync_counters').findOne({ _id: userId });
+    const latest = await db.collection<{ _id: string; value: number }>('sync_counters').findOne({ _id: userId }, browserPrimary);
     const upper = latest?.value ?? 0;
     if (upper === 0 || (after !== null && after >= upper)) return c.json({ rows: [], cursor, nextCursor: upper, hasMore: false });
 
@@ -537,31 +612,35 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     if (after === null && since) filter.updatedAt = { $gte: new Date(since) };
     if (encOnly) filter.encV = 0;
 
-    const metaRows = await collections.notes(db).find(filter).sort({ syncSequence: 1, _id: 1 }).limit(PULL_PAGE + 1).toArray();
+    const metaRows = await collections.notes(db).find(filter, browserPrimary).sort({ syncSequence: 1, _id: 1 }).limit(PULL_PAGE + 1).toArray();
     const hasMore = metaRows.length > PULL_PAGE;
     if (hasMore) metaRows.pop();
     const nextCursor = hasMore ? metaRows[metaRows.length - 1].syncSequence ?? 0 : upper;
     if (metaRows.length === 0) return c.json({ rows: [], cursor, nextCursor, hasMore: false });
 
-    const { google } = await getLiveGoogleTokens(db, userId);
+    // A page made entirely of protected markers can be read from metadata alone.
+    const provider = !browserStandard || metaRows.some(row => row.encV === 0)
+      ? await getLiveGoogleTokens(db, userId) : null;
 
     // Bound Drive requests while retaining row order. This does not replace
     // pagination or a durable sync cursor for large accounts.
     const unreadable: string[] = [];
     const rows = (await mapConcurrent(metaRows, PULL_PAGE, async (m) => {
+        if (browserStandard && m.encV !== 0) {
+          return { ...toWireRow(m, { title: '', body: '', items: [], payload: null }), enc_v: 1, protected: true };
+        }
+        if (!provider) throw new Error('missing_drive_provider');
         try {
           // A deleted note's file is only in the Drive trash, where it stays readable. Sending its content
           // lets every device keep it in a Recycle Bin and restore the real note, not an empty one.
-          const raw = await google.getNoteFileContent(m.driveFileId);
+          const raw = await provider.google.getNoteFileContent(m.driveFileId);
           const content = migrateAtomicFile(raw);
           // Drive can change before the metadata transaction commits (or remain
           // changed after a failed commit). Never label that content with the old
-          // metadata version or advance the caller past it. Legacy rows without a
-          // fingerprint retain compatibility, with identity/flag checks only.
-          if (content.id !== m._id || content.kind !== m.kind ||
-              content.pinned !== m.pinned || !!content.important !== !!m.important || content.encV !== m.encV ||
-              (m.contentHash && noteContentHash({ ...content, enc_v: content.encV }) !== m.contentHash)) {
-            throw httpError('note_content_mismatch', 409);
+          // metadata version or advance the caller past it.
+          if (!matchesNoteContent(m, content)) {
+            throw httpError('note_content_mismatch', 409,
+              browserStandard ? { noteId: m._id, version: m.localVersion } : undefined);
           }
           return toWireRow(m, { title: content.title, body: content.body, items: content.items, payload: content.payload });
         } catch (error) {

@@ -1,9 +1,9 @@
-import type { Hono } from 'hono';
+import type { Env, Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { ZodError } from 'zod';
 import { isInvalidGrant } from '../lib/googleOAuth.js';
 
-export function registerErrorHandler(app: Hono) {
+export function registerErrorHandler<E extends Env>(app: Hono<E>, { logErrors = true } = {}) {
   app.onError((err, c) => {
     if (err instanceof ZodError) return c.json({ error: 'invalid_request', issues: err.issues.map(({ path, message }) => ({ path, message })) }, 400);
     if (err instanceof HTTPException) return err.getResponse();
@@ -21,8 +21,11 @@ export function registerErrorHandler(app: Hono) {
     // The stack only, never the error object: a Google client error carries the request, including
     // an Authorization header with a bearer token, and this output goes to the hosting log.
     // eslint-disable-next-line no-console
-    console.error(err instanceof Error ? (err.stack ?? err.message) : 'non-Error thrown');
-    if (known.status === 409) return c.json({ error: err.message }, 409);
+    if (logErrors) console.error(err instanceof Error ? (err.stack ?? err.message) : 'non-Error thrown');
+    if (known.status === 409 && (logErrors ||
+        ['operation_in_progress', 'no_google_account_linked', 'drive_not_initialized', 'sync_request_mismatch', 'insufficient_energy'].includes(err.message))) {
+      return c.json({ error: err.message }, 409);
+    }
     return c.json({ error: 'internal_error' }, 500);
   });
 }

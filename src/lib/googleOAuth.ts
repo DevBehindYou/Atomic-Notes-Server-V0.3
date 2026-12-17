@@ -29,6 +29,13 @@ export function getOAuthClientForServerAuthCode() {
   return new google.auth.OAuth2(process.env.GOOGLE_CLIENT_ID, process.env.GOOGLE_CLIENT_SECRET);
 }
 
+export function getBrowserAuthUrl(state: string, challenge: string): string {
+  const url = new URL(getAuthUrl(state));
+  url.searchParams.set('code_challenge', challenge);
+  url.searchParams.set('code_challenge_method', 'S256');
+  return url.toString();
+}
+
 export function getAuthUrl(state: string): string {
   const client = getOAuthClient();
   return client.generateAuthUrl({

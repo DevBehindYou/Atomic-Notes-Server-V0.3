@@ -67,7 +67,7 @@ jobs:
         run: npm test
       - name: Start disposable MongoDB replica set
         run: |
-          docker run -d --name atomic-test-mongo -p 127.0.0.1:27017:27017 mongo:7.0 --replSet rs0 --bind_ip_all
+          docker run -d --name atomic-test-mongo -p 127.0.0.1:27017:27017 public.ecr.aws/docker/library/mongo@sha256:2e7d41a1f44c2298ee549ab9be485f1e09fc80864b39d55b2a738d7bd8651208 --replSet rs0 --bind_ip_all
           for attempt in {1..30}; do
             if docker exec atomic-test-mongo mongosh --quiet --eval 'db.adminCommand({ping:1})'; then break; fi
             sleep 2

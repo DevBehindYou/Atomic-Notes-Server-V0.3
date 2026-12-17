@@ -14,10 +14,14 @@ import notificationsRoute from './routes/notifications.js';
 import capabilitiesRoute from './routes/capabilities.js';
 import delegationRoute from './routes/delegation.js';
 import { registerErrorHandler } from './middleware/errorHandler.js';
+import { browserIntegration } from './routes/browser.js';
+import { MAX_API_BODY_BYTES } from './lib/browserDelegation.js';
 
 const app = new Hono().basePath('/api');
 app.use('*', preventApiCaching);
-app.use('*', bodyLimit({ maxSize: 4 * 1024 * 1024, onError: (c) => c.json({ error: 'request_too_large' }, 413) }));
+// Mount before bodyLimit so the delegation verifier receives the original byte stream.
+if (process.env.ATOMIC_BROWSER_ENABLED === 'true') app.route('/browser', browserIntegration.route);
+app.use('*', bodyLimit({ maxSize: MAX_API_BODY_BYTES, onError: (c) => c.json({ error: 'request_too_large' }, 413) }));
 
 app.use(
   '*',
