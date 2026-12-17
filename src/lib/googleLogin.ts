@@ -35,6 +35,7 @@ export async function completeGoogleAccount<T>(
   db: Db, client: Pick<ReturnType<typeof getOAuthClient>, 'verifyIdToken'>, tokens: Credentials,
   onReady: (user: { id: string; email: string }, returning: boolean) => Promise<T>,
   setupFolders = ensureAppFolders, profileOf = fetchGoogleProfile,
+  admitEmail?: (email: string) => boolean,
 ) {
   if (!tokens.access_token) return { error: 'incomplete_token_response' as const };
   // Older exchanges may omit scope metadata. Reject only an explicit grant list
@@ -54,6 +55,8 @@ export async function completeGoogleAccount<T>(
     : await profileOf(tokens.access_token);
   if (!payload && !tokens.id_token) return { error: 'incomplete_token_response' as const };
   if (!payload?.email || !payload.sub || payload.email_verified !== true) return { error: 'invalid_id_token' as const };
+  const email = payload.email.toLowerCase();
+  if (admitEmail && !admitEmail(email)) return { error: 'browser_pilot_account_required' as const };
   const googleAccountId = payload.sub;
   const release = await acquireOperationLock(db, `google:${googleAccountId}`);
   try {
@@ -61,7 +64,6 @@ export async function completeGoogleAccount<T>(
     const refreshToken = tokens.refresh_token || (existing ? decryptToken(existing.encryptedRefreshToken) : null);
     if (!refreshToken) return { error: 'refresh_token_required' as const, hint: 'Grant offline Drive access, then sign in again.' };
     const now = new Date();
-    const email = payload.email.toLowerCase();
     const userId = existing?.userId ?? randomUUID();
     try {
       await withTransaction(async (session) => {

@@ -341,6 +341,9 @@ test('browser routes are absent by default and configuration accepts only the ga
     GOOGLE_REDIRECT_URI: config.redirectUri,
   };
   assert.deepEqual(readBrowserConfig(env), config);
+  assert.equal(readBrowserConfig({ ...env, ATOMIC_BROWSER_PILOT_EMAIL_SHA256: 'invalid' }), null);
+  assert.equal(readBrowserConfig({ ...env, ATOMIC_BROWSER_PILOT_EMAIL_SHA256: '1'.repeat(64) })?.pilotEmailDigest,
+    '1'.repeat(64));
   for (const bad of [
     { ATOMIC_BROWSER_ENABLED: 'false' }, { ATOMIC_BROWSER_DELEGATION_KEY: 'bad' },
     { ATOMIC_BROWSER_ORIGIN: 'http://browser.example' }, { ATOMIC_BROWSER_ORIGIN: config.origin + '/' },
