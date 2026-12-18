@@ -1,0 +1,263 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+import { Hono } from 'hono';
+
+if (
+  !/^mongodb:\/\/(127\.0\.0\.1|localhost):\d+\/\?replicaSet=rs0&directConnection=true$/.test(
+    process.env.MONGODB_URI ?? '',
+  )
+) {
+  throw new Error('Requires the disposable local rs0 replica set');
+}
+process.env.MONGODB_DB_NAME = 'atomic_test_' + randomUUID().slice(0, 20);
+process.env.ADMIN_API_KEY = randomUUID();
+delete process.env.COIN_EXPIRY_ACTIVATED_AT;
+const { getDb, closeDb } = await import('../src/db/mongo');
+const { collections } = await import('../src/db/collections');
+const { default: admin } = await import('../src/routes/admin');
+const { registerErrorHandler } = await import('../src/middleware/errorHandler');
+const app = new Hono();
+registerErrorHandler(app);
+app.route('/admin', admin);
+
+test('Controller directory and atomic coin operations', { timeout: 90000 }, async (t) => {
+  const db = await getDb();
+  let owned = false;
+  try {
+    assert.deepEqual(await db.listCollections().toArray(), []);
+    owned = true;
+    const call = async (path: string, body: object, status = 200) => {
+      const res = await app.request('/admin/' + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-admin-api-key': process.env.ADMIN_API_KEY! },
+        body: JSON.stringify(body),
+      });
+      const result = (await res.json()) as {
+        rows: Array<{ user_id: string; before: number; skip: string | null; total_notes: number; state: string }>;
+        request_id: string;
+        total: number;
+        state: string;
+        error: string;
+        preview_only: boolean;
+        next_cursor: string | null;
+      };
+      assert.equal(res.status, status, JSON.stringify(result).slice(0, 240));
+      return result;
+    };
+    const users = Array.from({ length: 30 }, (_, i) => ({
+      _id: randomUUID(),
+      email: 'sample' + i + '@example.test',
+      displayName: 'private',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }));
+    const [a, b, c] = users.map((u) => u._id);
+    await collections.users(db).insertMany(users);
+    const wallets = collections.atomicUsers(db);
+    await wallets.insertMany(
+      users
+        .slice(0, 4)
+        .map((u, i) => ({
+          _id: u._id,
+          username: 'Operator' + i,
+          noteLimit: 30,
+          coins: i === 1 ? 2 : 50,
+          energy: 14,
+          energyCap: 120,
+          createdAt: new Date(),
+          lastDailyGrantAt: null,
+          lastStandardSyncAt: null,
+        })),
+    );
+    await db.collection('vaults').insertOne({ _id: b, secret: 'never_return' } as never);
+    await db.collection('notes').insertMany([
+      { userId: b, deleted: false, body: 'never_return' },
+      { userId: b, deleted: true },
+    ]);
+    const preview = (ids: string[], operation = 'grant', amount = 10) => ({
+      action: 'preview',
+      request_id: randomUUID(),
+      operation,
+      amount,
+      scope: 'selected',
+      user_ids: ids,
+      reason: 'Internal synthetic reason',
+    });
+    const commit = (request_id: string) => ({ action: 'commit', request_id });
+    const balance = async (id: string) => (await wallets.findOne({ _id: id }))!.coins;
+    await t.test('authentication, pagination, exact matching and field allowlist', async () => {
+      for (const path of ['users', 'bulk'])
+        assert.equal((await app.request('/admin/' + path, { method: 'POST' })).status, 401);
+      const first = await call('users', { limit: 25 });
+      const second = await call('users', { cursor: first.next_cursor });
+      assert.equal(first.rows.length, 25);
+      assert.equal(second.rows.length, 5);
+      assert.equal(new Set([...first.rows, ...second.rows].map((r) => r.user_id)).size, 30);
+      assert.equal(second.next_cursor, null);
+      await call('users', { cursor: 'bad' }, 409);
+      await call('users', { limit: 500 }, 400);
+      assert.equal((await call('users', { filter: 'wallet' })).rows.length, 4);
+      assert.equal((await call('users', { filter: 'no_wallet', limit: 50 })).rows.length, 26);
+      for (const q of ['SAMPLE1@EXAMPLE.TEST', 'Operator1', b]) {
+        const page = await call('users', { q, filter: 'vault' });
+        assert.equal(page.rows.length, 1);
+        assert.equal(page.rows[0].total_notes, 1);
+        assert.equal(page.rows[0].user_id, b);
+        assert.doesNotMatch(JSON.stringify(page), /never_return|private/);
+      }
+    });
+    await t.test('bounds, mismatched requests and all-wallet deduction bypasses', async () => {
+      await call('bulk', preview([a], 'grant', 0), 400);
+      await call('bulk', preview([a], 'grant', 1.5), 400);
+      await call('bulk', preview([a], 'grant', 1001), 400);
+      await call('bulk', preview([randomUUID()]), 409);
+      const all = { action: 'preview', scope: 'all', amount: 1, operation: 'deduct', reason: 'test preview' };
+      for (const input of [
+        all,
+        { ...all, scope: 'filtered', filter: 'wallet' },
+        preview(
+          users.slice(0, 4).map((u) => u._id),
+          'deduct',
+        ),
+      ]) {
+        const data = await call('bulk', { ...input, request_id: randomUUID() });
+        assert.equal(data.preview_only, true);
+        assert.equal((await call('bulk', commit(data.request_id), 409)).error, 'all_deductions_preview_only');
+      }
+      assert.equal(await balance(a), 50);
+      const allGrant = await call('bulk', { ...all, request_id: randomUUID(), operation: 'grant' });
+      assert.equal(allGrant.total, 4);
+      assert.equal(allGrant.rows.length, 30);
+    });
+    await t.test(
+      'replay and concurrency yield one settlement and one ledger entry per eligible recipient',
+      async () => {
+        const cmd = preview([a, b, a, users[6]._id]);
+        const plan = await call('bulk', cmd);
+        assert.equal(plan.total, 20);
+        assert.equal(plan.rows.length, 3);
+        await call('bulk', { ...cmd, amount: 7 }, 409);
+        assert.deepEqual(await call('bulk', cmd), plan);
+        assert.equal(await balance(a), 50);
+        const done = await Promise.all([1, 2].map(() => call('bulk', commit(cmd.request_id))));
+        assert.deepEqual(done[0], done[1]);
+        assert.equal(done[0].state, 'completed');
+        assert.equal(await balance(a), 60);
+        assert.equal(await balance(b), 12);
+        assert.equal(await collections.energyLedger(db).countDocuments(), 2);
+        assert.equal(await collections.coinOperations(db).countDocuments(), 2);
+        assert.equal(await wallets.countDocuments(), 4);
+        assert.doesNotMatch(
+          JSON.stringify(await collections.energyLedger(db).find().toArray()),
+          /Internal synthetic/,
+        );
+        assert.deepEqual(await call('bulk', { action: 'status', request_id: cmd.request_id }), done[0]);
+        assert.ok(
+          (await call('bulk', { action: 'recent' })).rows.some((r: { state: string }) => r.state === 'completed'),
+        );
+      },
+    );
+    await t.test('targeted debits skip insufficient balances and do not touch energy', async () => {
+      const plan = await call('bulk', preview([a, b], 'deduct', 15));
+      assert.equal(plan.total, 15);
+      assert.equal(plan.rows.find((r) => r.user_id === b)?.skip, 'insufficient_coins');
+      await call('bulk', commit(plan.request_id));
+      assert.equal(await balance(a), 45);
+      assert.equal(await balance(b), 12);
+      assert.equal((await wallets.findOne({ _id: a }))!.energy, 14);
+    });
+    await t.test('stale or expired reviews roll back the entire transaction', async () => {
+      const plan = await call('bulk', preview([a, c]));
+      const [first, last] = plan.rows;
+      await wallets.updateOne({ _id: last.user_id }, { $inc: { coins: 1 } });
+      assert.equal((await call('bulk', commit(plan.request_id), 409)).error, 'stale_preview');
+      assert.equal(await balance(first.user_id), first.before);
+      assert.equal(await collections.energyLedger(db).countDocuments(), 3);
+      const expired = await call('bulk', preview([b]));
+      await db
+        .collection<{ _id: string; expires_at: Date }>('controller_coin_batches')
+        .updateOne({ _id: expired.request_id }, { $set: { expires_at: new Date(0) } });
+      assert.equal((await call('bulk', commit(expired.request_id), 409)).error, 'preview_expired');
+    });
+    await t.test('migrated coin lots expire and spend exactly once', async () => {
+      const id = users[3]._id;
+      await wallets.updateOne({ _id: id }, { $set: { coinLotsVersion: 1 } });
+      for (const [n, amount] of [10, 40].entries())
+        await collections.coinLots(db).insertOne({
+          _id: id + ':' + n,
+          userId: id,
+          operationId: id + ':' + n,
+          creditedAt: new Date(),
+          source: 'controller',
+          amount,
+          remaining: amount,
+          expiresAt: new Date(Date.now() + (n ? 1 : -1) * 86400000),
+        });
+      const plan = await call('bulk', preview([id], 'deduct', 8));
+      assert.equal(plan.rows[0].before, 40);
+      await call('bulk', commit(plan.request_id));
+      await call('bulk', commit(plan.request_id));
+      assert.equal(await balance(id), 32);
+      assert.equal((await collections.coinLots(db).findOne({ _id: id + ':1' }))!.remaining, 32);
+      const credit = await call('bulk', preview([id]));
+      await call('bulk', commit(credit.request_id));
+      assert.equal(await balance(id), 42);
+      assert.equal((await collections.coinLots(db).findOne({ _id: id + ':' + credit.request_id }))!.remaining, 10);
+    });
+    await t.test('full 50-wallet batch, large audience refusal and exact spending ceiling', async () => {
+      const more = Array.from({ length: 970 }, (_, i) => ({
+        _id: randomUUID(),
+        email: 'scale' + i + '@example.test',
+        displayName: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }));
+      await collections.users(db).insertMany(more);
+      await wallets.insertMany(
+        more
+          .slice(0, 50)
+          .map((u) => ({
+            _id: u._id,
+            username: '',
+            noteLimit: 30,
+            coins: 0,
+            energy: 20,
+            energyCap: 120,
+            createdAt: new Date(),
+            lastDailyGrantAt: null,
+            lastStandardSyncAt: null,
+          })),
+      );
+      const ids = more.slice(0, 50).map((u) => u._id);
+      assert.equal((await call('users', { limit: 100 })).rows.length, 100);
+      assert.equal(
+        (
+          await call(
+            'bulk',
+            {
+              action: 'preview',
+              request_id: randomUUID(),
+              amount: 1,
+              operation: 'grant',
+              reason: 'full cohort',
+              scope: 'all',
+            },
+            409,
+          )
+        ).error,
+        'limit_exceeded',
+      );
+      await call('bulk', preview(ids, 'grant', 201), 409);
+      const p = await call('bulk', preview(ids, 'grant', 200));
+      assert.equal(p.total, 10000);
+      const paid = await call('bulk', commit(p.request_id));
+      assert.equal(paid.state, 'completed');
+      assert.equal(await wallets.countDocuments({ _id: { $in: ids }, coins: 200 }), 50);
+      assert.equal(await collections.coinOperations(db).countDocuments({ requestId: p.request_id }), 50);
+    });
+  } finally {
+    if (owned) await db.dropDatabase();
+    await closeDb();
+  }
+});

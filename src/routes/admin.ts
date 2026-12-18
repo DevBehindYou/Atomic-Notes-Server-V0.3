@@ -9,6 +9,8 @@ import { getDb, withTransaction } from '../db/mongo.js';
 import { collections, type NotificationDoc } from '../db/collections.js';
 import { requireAdmin } from '../middleware/adminAuth.js';
 import { computeControllerStats } from '../lib/adminStats.js';
+import { directorySchema, listUsers } from '../lib/adminDirectory.js';
+import { batchSchema, handleBatch } from '../lib/controllerBatches.js';
 import { logEvent } from '../lib/logs.js';
 import { getEnvIssues } from '../lib/env.js';
 import { NOTE_LIMIT } from '../lib/energy.js';
@@ -18,6 +20,18 @@ import { checkLogin, controllerSessionEpoch, recordLoginFailure, recordLoginSucc
 
 const admin = new Hono();
 admin.use('*', requireAdmin);
+
+admin.post('/users', async c => {
+  const query = directorySchema.parse(await c.req.json());
+  const db = await getDb();
+  return c.json(await withTransaction(session => listUsers(db, session, query),
+    { readConcern: { level: 'snapshot' } }));
+});
+
+admin.post('/bulk', async c => {
+  const command = batchSchema.parse(await c.req.json());
+  return c.json(await handleBatch(await getDb(), command));
+});
 
 // ---------------------------------------------------------------------------
 // health
