@@ -5,6 +5,19 @@ import { ENERGY } from './energyPolicy.js';
 import { httpError } from './httpError.js';
 import { escapeRegex } from './validation.js';
 
+export const directoryFilter = z.enum([
+  'all',
+  'wallet',
+  'no_wallet',
+  'vault',
+  'joined_7',
+  'joined_30',
+  'grant_7',
+  'low_energy',
+  'zero_coins',
+  'upgraded',
+]);
+
 export const directorySchema = z
   .object({
     q: z
@@ -13,7 +26,7 @@ export const directorySchema = z
       .max(254)
       .regex(/^[^\0]*$/)
       .optional(),
-    filter: z.enum(['all', 'wallet', 'no_wallet', 'vault']).optional(),
+    filter: directoryFilter.optional(),
     cursor: z.string().optional(),
     limit: z.union([z.literal(25), z.literal(50), z.literal(100)]).optional(),
   })
@@ -92,6 +105,78 @@ export async function listUsers(
     if (filter === 'vault' && source !== 'vaults') pipeline.push(...membership('vaults', true));
     if (filter === 'wallet' && source !== 'atomic_users') pipeline.push(...membership('atomic_users', true));
     if (filter === 'no_wallet') pipeline.push(...membership('atomic_users', false));
+    // Apply predicates before the seek limit, including when searching by username.
+    if (filter === 'joined_7' || filter === 'joined_30') {
+      const joined = {
+        createdAt: { $gte: new Date(now.getTime() - (filter === 'joined_7' ? 7 : 30) * 86400000), $lte: now },
+      };
+      if (source === 'users') pipeline.push({ $match: joined });
+      else
+        pipeline.push(
+          {
+            $lookup: {
+              from: 'users',
+              localField: '_id',
+              foreignField: '_id',
+              pipeline: [{ $match: joined }, { $project: { _id: 1 } }],
+              as: 'joined',
+            },
+          },
+          { $match: { 'joined.0': { $exists: true } } },
+        );
+    }
+    const predicate = {
+      grant_7: { lastDailyGrantAt: { $gte: new Date(now.getTime() - 7 * 86400000), $lte: now } },
+      low_energy: { energy: { $gte: 0, $lte: 20 } },
+      upgraded: { noteLimit: { $gt: freeNoteLimit } },
+    };
+    if (filter === 'grant_7' || filter === 'low_energy' || filter === 'upgraded' || filter === 'zero_coins') {
+      const check: Document[] =
+        filter === 'zero_coins'
+          ? [
+              {
+                $lookup: {
+                  from: 'coin_lots',
+                  localField: '_id',
+                  foreignField: 'userId',
+                  pipeline: [
+                    {
+                      $match: {
+                        remaining: { $gt: 0 },
+                        $or: [{ expiresAt: { $type: 'null' } }, { expiresAt: { $gt: now } }],
+                      },
+                    },
+                    { $limit: 1 },
+                    { $project: { _id: 1 } },
+                  ],
+                  as: 'positive',
+                },
+              },
+              {
+                $match: {
+                  $or: [
+                    { coinLotsVersion: 1, 'positive.0': { $exists: false } },
+                    { coinLotsVersion: { $ne: 1 }, coins: 0 },
+                  ],
+                },
+              },
+            ]
+          : [{ $match: predicate[filter] }];
+      if (source === 'atomic_users') pipeline.push(...check);
+      else
+        pipeline.push(
+          {
+            $lookup: {
+              from: 'atomic_users',
+              localField: '_id',
+              foreignField: '_id',
+              pipeline: [...check, { $project: { _id: 1 } }],
+              as: 'eligible',
+            },
+          },
+          { $match: { 'eligible.0': { $exists: true } } },
+        );
+    }
     pipeline.push({ $limit: limit + 1 }, { $project: { _id: 1 } });
     const hits = await db.collection(source).aggregate<{ _id: string }>(pipeline, options).toArray();
     return hits.map((hit) => hit._id);

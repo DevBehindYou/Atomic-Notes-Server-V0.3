@@ -18,8 +18,21 @@ import { coinDetails, coinFingerprint, coinOperationId, creditCoinLot, prepareCo
 import { AUDIENCES, audienceUserIds } from '../lib/notificationFeed.js';
 import { checkLogin, controllerSessionEpoch, recordLoginFailure, recordLoginSuccess, revokeControllerSessions } from '../lib/controllerLogin.js';
 
+import { campaign, campaignSchema } from '../lib/inboxCampaign.js';
+import { insights, insightSchema } from '../lib/controllerInsights.js';
+
 const admin = new Hono();
 admin.use('*', requireAdmin);
+
+admin.post('/campaigns', async c => {
+  const input = campaignSchema.parse(await c.req.json());
+  return c.json(await campaign(await getDb(), input));
+});
+
+admin.post('/insights', async c => {
+  const input = insightSchema.parse(await c.req.json());
+  return c.json(await insights(await getDb(), input));
+});
 
 admin.post('/users', async c => {
   const query = directorySchema.parse(await c.req.json());
@@ -414,7 +427,8 @@ admin.patch('/notifications', async (c) => {
   if (Object.keys(fields).length === 0) return c.json({ error: 'no fields to update' }, 400);
 
   const result = await collections.notifications(db).findOneAndUpdate(
-    { _id: body.id },
+    { _id: body.id, ...(Object.keys(fields).some(k => k !== 'status') || fields.status === 'active'
+      ? { targetAudience: { $ne: 'campaign' } } : {}) },
     { $set: fields },
     { returnDocument: 'after' },
   );

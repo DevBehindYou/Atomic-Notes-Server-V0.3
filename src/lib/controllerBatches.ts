@@ -3,7 +3,7 @@ import type { ClientSession, Db } from 'mongodb';
 import { z } from 'zod';
 import { collections } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
-import { listUsers } from './adminDirectory.js';
+import { directoryFilter, listUsers } from './adminDirectory.js';
 import {
   coinFingerprint,
   coinOperationId,
@@ -29,7 +29,7 @@ const preview = z
     scope: z.enum(['selected', 'filtered', 'all']),
     user_ids: z.array(z.guid()).min(1).max(MAX_USERS).optional(),
     q: z.string().trim().max(254).optional(),
-    filter: z.enum(['all', 'wallet', 'no_wallet', 'vault']).optional(),
+    filter: directoryFilter.optional(),
   })
   .strict()
   .refine((b) => {
