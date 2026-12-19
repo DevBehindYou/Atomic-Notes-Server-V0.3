@@ -15,6 +15,7 @@ process.env.ADMIN_API_KEY = randomUUID();
 delete process.env.COIN_EXPIRY_ACTIVATED_AT;
 const { getDb, closeDb } = await import('../src/db/mongo');
 const { collections } = await import('../src/db/collections');
+const { ensureControllerIndexes } = await import('../src/db/controllerIndexes');
 const { default: admin } = await import('../src/routes/admin');
 const { registerErrorHandler } = await import('../src/middleware/errorHandler');
 const app = new Hono();
@@ -43,6 +44,7 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
           total_notes: number;
           state: string;
           date: string;
+          coinsDelta: number;
           joined: number;
           credited: number;
           restored: number;
@@ -76,6 +78,12 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         version: number;
         items: { content: { subject: string } }[];
         next_cursor: string | null;
+        activity_after: { owner: string; id: string; at: string } | null;
+        current: { matched: number; discrepant: number; unknown: number } | null;
+        summary: { owners: number; matched: number; discrepant: number; unknown: number;
+          unattributed: number; entries: number; opening: {coins: number; energy:number};
+          closing:{coins: number; energy:number}; net:{coins: number; energy:number} };
+        status: string;
       };
       assert.equal(res.status, status, JSON.stringify(result).slice(0, 240));
       return result;
@@ -807,6 +815,75 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         await call('insights', { from: '2021-02-29', through: '2021-03-02' }, 400);
       },
     );
+    await t.test('field search resolves normalized exact matches without mixing account columns', async () => {
+      await ensureControllerIndexes(db);
+      const source = users[0];
+      await wallets.updateOne({ _id: b }, { $set: { username: source.email } });
+      try {
+        const cases = [
+          { search_by: 'email', q: '  '+source.email.toUpperCase()+'  ', target: a },
+          { search_by: 'username', q: source.email.toUpperCase(), target: b },
+          { search_by: 'id', q: a.toUpperCase(), target: a },
+        ];
+        for (const { target, ...input } of cases)
+          assert.deepEqual((await call('users', input)).rows.map(row => row.user_id), [target]);
+        assert.equal((await call('users',{search_by:'email',q:'sample0'})).rows.length,0);
+        assert.equal((await call('users',{search_by:'id',q:'not-an-id'})).rows.length,0);
+        const indexed = await db.collection('users').find({email:source.email}, {
+          collation: {locale:'en',strength:2,normalization:true}, hint:'controller_email_ci',
+        }).limit(1).toArray();
+        assert.equal(indexed[0]._id,a);
+      } finally {
+        await wallets.updateOne({ _id: b }, { $set: { username: 'Operator1' } });
+      }
+    });
+    await t.test('activity keyset paging is stable and account scoped even with identical timestamps', async () => {
+      const owner = users[25]._id;
+      const when = new Date();
+      await collections.energyLedger(db).insertMany(Array.from({length:22},(_,i)=>({
+        _id:randomUUID(), userId:owner, kind:'admin_adjust', coinsDelta:i, energyDelta:0,
+        resultingCoins:i, resultingEnergy:0, createdAt:when, note:'never expose admin text',
+        reason:i===0?'controller_reversal':'private_reason',
+      })));
+      const first = await call('insights',{user_id:owner,activity_kind:'admin_adjust'});
+      assert.equal(first.rows.length,20);
+      assert.ok(first.activity_after);
+      const second = await call('insights',{user_id:owner,activity_kind:'admin_adjust',activity_after:first.activity_after});
+      assert.equal(second.rows.length,2);
+      assert.equal(second.activity_after,null);
+      assert.equal(new Set([...first.rows,...second.rows].map(row=>row.coinsDelta)).size,22);
+      assert.equal((await call('insights',{user_id:owner,activity_kind:'daily_grant'})).rows.length,0);
+      await call('insights',{user_id:a,activity_after:first.activity_after},409);
+      assert.doesNotMatch(JSON.stringify([first,second]),/never expose|private_reason/);
+    });
+    await t.test('period balance audit separates valid trails, differences and missing sequence rows', async () => {
+      const ids = users.slice(26,30).map(u=>u._id);
+      const item = (owner: string, time: string, delta: number, coins: number, sequence: number) => ({
+        _id:randomUUID(), userId:owner, kind:'admin_adjust' as const, coinsDelta:delta, energyDelta:0,
+        resultingCoins:coins, resultingEnergy:10, createdAt:new Date(time), note:'private audit text', historySequence:sequence,
+      });
+      const past = '2019-12-20';
+      await collections.energyLedger(db).insertMany([
+        item(ids[0],past+'T01:00:00Z',4,9,1),item(ids[0],past+'T02:00:00Z',-1,8,2),
+        item(ids[1],past+'T01:00:00Z',5,10,1),item(ids[1],past+'T02:00:00Z',-1,7,2),
+        item(ids[2],past+'T01:00:00Z',5,10,8),item(ids[2],past+'T02:00:00Z',-1,9,10),
+        item(ids[3],past+'T02:00:00Z',-3,7,1),
+      ]);
+      const report = await call('insights',{reconcile:{from:past,through:past}});
+      assert.equal(report.status,'ready');
+      assert.deepEqual(report.summary,{
+        owners:4, matched:2, discrepant:1, unknown:1, unattributed:0, entries:7,
+        opening:{coins:15,energy:20}, net:{coins:0,energy:0}, closing:{coins:15,energy:20},
+      });
+      assert.equal(report.current,null);
+      assert.doesNotMatch(JSON.stringify(report),/private audit text|userId|example.test/);
+      const now=new Date().toISOString();
+      await wallets.insertOne({_id:ids[0],coins:9,energy:10} as never);
+      await collections.energyLedger(db).insertOne(item(ids[0],now,3,8,3));
+      const recent=await call('insights',{reconcile:{hours:24}});
+      assert.ok(recent.current && recent.current.discrepant>=1);
+      await call('insights',{reconcile:{days:365}},400);
+    });
   } finally {
     if (owned) await db.dropDatabase();
     await closeDb();

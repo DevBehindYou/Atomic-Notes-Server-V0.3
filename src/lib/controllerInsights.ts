@@ -1,30 +1,40 @@
-import type { Db } from 'mongodb';
+import type { Db, Filter } from 'mongodb';
 import { z } from 'zod';
-import { collections } from '../db/collections.js';
+import { collections, type EnergyLedgerDoc } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
 import { httpError } from './httpError.js';
 
-export const insightSchema = z.union([
+import { balanceReport } from './controllerBalanceReport.js';
+
+const period = z.union([
   z.object({ days: z.union([z.literal(7), z.literal(30), z.literal(90)]) }).strict(),
   z.object({ hours: z.literal(24) }).strict(),
   z.object({ from: z.iso.date(), through: z.iso.date() }).strict(),
-  z.object({ user_id: z.guid() }).strict(),
+]);
+const activityPosition = z
+  .object({ at: z.iso.datetime({ precision: 3 }), id: z.guid(), owner: z.guid() })
+  .strict();
+const activityKinds = z.enum(['daily_grant', 'convert', 'spend', 'purchase', 'admin_adjust']);
+export const insightSchema = z.union([
+  period,
+  z.object({ reconcile: period }).strict(),
+  z
+    .object({
+      user_id: z.guid(),
+      activity_kind: activityKinds.optional(),
+      activity_after: activityPosition.optional(),
+    })
+    .strict(),
 ]);
 const day = 86400000;
-function interval(query: Exclude<z.infer<typeof insightSchema>, { user_id: string }>, now: Date) {
+function interval(query: z.infer<typeof period>, now: Date) {
   const end = +now + 1; // inclusive millisecond at the snapshot boundary
   const today = Math.floor(+now / day) * day;
   const unit = 'hours' in query ? 3600000 : day;
   const start =
     'hours' in query ? end - day : 'days' in query ? today - (query.days - 1) * day : Date.parse(query.from);
   const last = 'through' in query ? Date.parse(query.through) : today;
-  if (
-    !Number.isFinite(start + last) ||
-    last > today ||
-    last < start ||
-    last - start >= 90 * day ||
-    start < 0
-  )
+  if (!Number.isFinite(start + last) || last > today || last < start || last - start >= 90 * day || start < 0)
     throw httpError('invalid_interval', 409);
   const stop = Math.min(end, last + day);
   const count = Math.ceil((stop - start) / unit);
@@ -38,6 +48,10 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
     async (session) => {
       const opts = { session, maxTimeMS: 5000, allowDiskUse: false };
       const now = new Date();
+      if ('reconcile' in query) {
+        const { start, stop } = interval(query.reconcile, now);
+        return balanceReport(db, session, start, stop, now);
+      }
       if ('user_id' in query) {
         const id = query.user_id;
         if (!(await collections.users(db).findOne({ _id: id }, { ...opts, projection: { _id: 1 } })))
@@ -73,25 +87,33 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
         const signIn = await collections
           .sessions(db)
           .findOne({ userId: id }, { ...opts, sort: { createdAt: -1 }, projection: { createdAt: 1 } });
+        const after = query.activity_after;
+        if (after?.owner !== undefined && after.owner !== id) throw httpError('invalid_cursor', 409);
+        const predicate: Filter<EnergyLedgerDoc> = {
+          userId: id,
+          ...(query.activity_kind && { kind: query.activity_kind }),
+        };
+        if (after) {
+          const at = new Date(after.at);
+          predicate.$or = [{ createdAt: { $lt: at } }, { createdAt: at, _id: { $lt: after.id } }];
+        }
         const rows = await collections
           .energyLedger(db)
-          .find(
-            { userId: id },
-            {
-              ...opts,
-              projection: {
-                _id: 0,
-                kind: 1,
-                createdAt: 1,
-                coinsDelta: 1,
-                energyDelta: 1,
-                resultingCoins: 1,
-                resultingEnergy: 1,
-              },
+          .find(predicate, {
+            ...opts,
+            projection: {
+              _id: 1,
+              kind: 1,
+              reason: 1,
+              createdAt: 1,
+              coinsDelta: 1,
+              energyDelta: 1,
+              resultingCoins: 1,
+              resultingEnergy: 1,
             },
-          )
+          })
           .sort({ createdAt: -1, _id: -1 })
-          .limit(20)
+          .limit(21)
           .toArray();
         return {
           sessions,
@@ -100,7 +122,20 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
           signIn: signIn?.createdAt ?? null,
           grant: wallet?.lastDailyGrantAt ?? null,
           sync: wallet?.lastStandardSyncAt ?? null,
-          rows,
+          rows: rows
+            .slice(0, 20)
+            .map(({ kind, reason, createdAt, coinsDelta, energyDelta, resultingCoins, resultingEnergy }) => ({
+              kind,
+              createdAt,
+              coinsDelta,
+              energyDelta,
+              resultingCoins,
+              resultingEnergy,
+              category:
+                reason === 'controller_reversal' ? 'reversal' : reason === 'coin_expired' ? 'expiry' : null,
+            })),
+          activity_after:
+            rows.length === 21 ? { at: rows[19].createdAt.toISOString(), id: rows[19]._id, owner: id } : null,
         };
       }
       const { start, stop, prior, priorStop, count, unit } = interval(query, now);

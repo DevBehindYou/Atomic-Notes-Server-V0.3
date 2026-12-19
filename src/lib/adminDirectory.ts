@@ -4,6 +4,7 @@ import { atomicUserSchema, collections, type AtomicUserDoc } from '../db/collect
 import { ENERGY } from './energyPolicy.js';
 import { httpError } from './httpError.js';
 import { escapeRegex } from './validation.js';
+import { directoryCollation } from '../db/controllerIndexes.js';
 
 export const directoryFilter = z.enum([
   'all',
@@ -30,6 +31,7 @@ export const directorySchema = z
       .regex(/^[^\0]*$/)
       .optional(),
     filter: directoryFilter.optional(),
+    search_by: z.enum(['email', 'username', 'id']).optional(),
     cursor: z.string().optional(),
     limit: z.union([z.literal(25), z.literal(50), z.literal(100)]).optional(),
   })
@@ -85,7 +87,7 @@ export async function listUsers(
   query: z.infer<typeof directorySchema>,
   selected?: string[],
 ) {
-  const { limit = 25, filter = 'all', q, cursor } = directorySchema.parse(query);
+  const { limit = 25, filter = 'all', q, cursor, search_by: searchBy } = directorySchema.parse(query);
   const after = cursor === undefined ? undefined : afterId(cursor);
   if (selected && selected.length > 50) throw httpError('limit_exceeded', 409);
   const selection = selected && z.array(userId).parse(selected);
@@ -238,7 +240,25 @@ export async function listUsers(
   }
 
   let ids: string[];
-  if (q) {
+  if (q && searchBy === 'id') {
+    ids = userId.safeParse(q).success
+      ? await candidates('users', { _id: { $in: [q, q.toLowerCase(), q.toUpperCase()] } })
+      : [];
+  } else if (q && searchBy) {
+    // Isolate collation to the lookup. Directory paging and membership still
+    // use binary keys, even if two legacy accounts have case-variant IDs.
+    const source = searchBy === 'email' ? 'users' : 'atomic_users';
+    const hits = await db
+      .collection<{ _id: string }>(source)
+      .find(
+        { [searchBy]: q.normalize('NFC') },
+        { ...options, projection: { _id: 1 }, collation: directoryCollation },
+      )
+      .limit(501)
+      .toArray();
+    if (hits.length > 500) throw httpError('search_too_broad', 409);
+    ids = await candidates(source, { _id: { $in: hits.map((row) => row._id) } });
+  } else if (q) {
     // Search each owning collection directly. The existing email index is binary
     // and usernames can be mixed case, so bound scan time as well as result size.
     const exact = { $regex: `^\\s*${escapeRegex(q)}\\s*$`, $options: 'i' };
