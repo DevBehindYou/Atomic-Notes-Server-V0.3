@@ -34,7 +34,29 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         body: JSON.stringify(body),
       });
       const result = (await res.json()) as {
-        rows: Array<{ user_id: string; before: number; skip: string | null; total_notes: number; state: string }>;
+        rows: Array<{
+          user_id: string;
+          before: number;
+          skip: string | null;
+          total_notes: number;
+          state: string;
+          date: string;
+          joined: number;
+          credited: number;
+          debited: number;
+          converted: number;
+          upgrades: number;
+          received: number;
+          daily: number;
+          spent: number;
+          standard: number;
+          instant: number;
+        }>;
+        count: number;
+        issued: number;
+        proof: string;
+        recipients: unknown[];
+        sessions: number;
         request_id: string;
         total: number;
         state: string;
@@ -56,19 +78,17 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
     await collections.users(db).insertMany(users);
     const wallets = collections.atomicUsers(db);
     await wallets.insertMany(
-      users
-        .slice(0, 4)
-        .map((u, i) => ({
-          _id: u._id,
-          username: 'Operator' + i,
-          noteLimit: 30,
-          coins: i === 1 ? 2 : 50,
-          energy: 14,
-          energyCap: 120,
-          createdAt: new Date(),
-          lastDailyGrantAt: null,
-          lastStandardSyncAt: null,
-        })),
+      users.slice(0, 4).map((u, i) => ({
+        _id: u._id,
+        username: 'Operator' + i,
+        noteLimit: 30,
+        coins: i === 1 ? 2 : 50,
+        energy: 14,
+        energyCap: 120,
+        createdAt: new Date(),
+        lastDailyGrantAt: null,
+        lastStandardSyncAt: null,
+      })),
     );
     await db.collection('vaults').insertOne({ _id: b, secret: 'never_return' } as never);
     await db.collection('notes').insertMany([
@@ -107,6 +127,136 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         assert.doesNotMatch(JSON.stringify(page), /never_return|private/);
       }
     });
+    await t.test('cohort filters run before limiting and account reads exclude sensitive fields', async () => {
+      for (const path of ['campaigns', 'insights'])
+        assert.equal((await app.request('/admin/' + path, { method: 'POST' })).status, 401);
+      assert.equal((await call('users', { filter: 'joined_7' })).rows.length, 25);
+      assert.equal((await call('users', { filter: 'joined_30', q: users[0].email })).rows.length, 1);
+      assert.equal((await call('users', { filter: 'low_energy' })).rows.length, 4);
+      assert.equal((await call('users', { filter: 'zero_coins' })).rows.length, 0);
+      await wallets.updateOne({ _id: a }, { $set: { lastDailyGrantAt: new Date(), noteLimit: 60 } });
+      for (const filter of ['grant_7', 'upgraded'])
+        assert.deepEqual(
+          (await call('users', { filter })).rows.map((u) => u.user_id),
+          [a],
+        );
+      await collections
+        .sessions(db)
+        .insertOne({
+          _id: 'never_return',
+          userId: a,
+          createdAt: new Date(),
+          expiresAt: new Date(Date.now() + 60000),
+          revoked: false,
+        });
+      const info = await call('insights', { user_id: a });
+      assert.equal(info.sessions, 1);
+      assert.doesNotMatch(JSON.stringify(info), /never_return|private|example.test/);
+      await call('insights', { days: 365 }, 400);
+      await call('insights', { user_id: randomUUID() }, 409);
+    });
+    await t.test(
+      'review binds inbox recipients, content and duration with safe replay and no Community publication',
+      async () => {
+        const draft = {
+          id: randomUUID(),
+          audience: { scope: 'selected', ids: [a, b, b] },
+          subject: 'Maintenance',
+          description: 'Short window',
+          priority: 'normal',
+          type: 'maintenance',
+          dismissible: false,
+          hours: 24,
+        };
+        const review = await call('campaigns', { action: 'preview', draft });
+        assert.equal(review.recipients.length, 2);
+        assert.equal(await collections.notifications(db).countDocuments(), 0);
+        const send = { action: 'publish', draft, issued: review.issued, proof: review.proof };
+        await call('campaigns', { ...send, issued: Date.now() - 700000 }, 409);
+        await call('campaigns', { ...send, draft: { ...draft, subject: 'changed' } }, 409);
+        await call('campaigns', { ...send, draft: { ...draft, audience: { scope: 'all' } } }, 409);
+        for (const url of [
+          'javascript:alert(1)',
+          'https://example.test/',
+          'https://atomic-notes.devbehindyou.com.evil.test/',
+        ]) {
+          await call('campaigns', { action: 'preview', draft: { ...draft, button: { label: 'Open', url } } }, 400);
+        }
+        const results = await Promise.all([call('campaigns', send), call('campaigns', send)]);
+        assert.deepEqual(results[0], results[1]);
+        assert.equal(results[0].count, 2);
+        await call('campaigns', { ...send, draft: { ...draft, subject: 'changed' } }, 409);
+        assert.equal(await collections.notificationRecipients(db).countDocuments(), 2);
+        const { feedFor } = await import('../src/lib/notificationFeed');
+        assert.equal((await feedFor(db, a))[0].notification.dismissible, false);
+        assert.equal((await feedFor(db, b)).length, 1);
+        assert.equal((await feedFor(db, c)).length, 0);
+        assert.equal((await feedFor(db, a, null, new Date(Date.now() + 86401000))).length, 0);
+        const { default: publicRoute } = await import('../src/routes/public');
+        assert.deepEqual(await (await publicRoute.request('/notifications/active')).json(), { rows: [] });
+        const shifted = { ...draft, id: randomUUID(), audience: { scope: 'filtered', filter: 'upgraded', q: '' } };
+        const filtered = await call('campaigns', { action: 'preview', draft: shifted });
+        await wallets.updateOne({ _id: a }, { $set: { noteLimit: 30 } });
+        await call(
+          'campaigns',
+          { action: 'publish', draft: shifted, issued: filtered.issued, proof: filtered.proof },
+          409,
+        );
+        assert.equal(await collections.notifications(db).countDocuments(), 1);
+      },
+    );
+    await t.test(
+      'UTC analytics separate spend, daily energy and coin movement without account identifiers',
+      async () => {
+        const sample = randomUUID();
+        const now = new Date();
+        const data = [
+          ['spend', 0, -3, 'Standard sync'],
+          ['spend', 0, -5, 'Instant sync'],
+          ['convert', -2, 10, 'convert'],
+          ['daily_grant', 0, 10, 'grant'],
+          ['purchase', -4, 0, 'upgrade'],
+          ['admin_adjust', 7, 0, 'never_return'],
+        ] as const;
+        await collections
+          .energyLedger(db)
+          .insertMany(
+            data.map(([kind, coinsDelta, energyDelta, note]) => ({
+              _id: randomUUID(),
+              userId: sample,
+              createdAt: now,
+              kind,
+              coinsDelta,
+              energyDelta,
+              note,
+              resultingCoins: 0,
+              resultingEnergy: 0,
+            })),
+          );
+        for (const days of [7, 30, 90]) {
+          const chart = await call('insights', { days });
+          assert.equal(chart.rows.length, days);
+          const row = chart.rows.find((x) => x.date === now.toISOString().slice(0, 10))!;
+          assert.deepEqual(
+            [
+              row.joined,
+              row.credited,
+              row.debited,
+              row.converted,
+              row.upgrades,
+              row.received,
+              row.daily,
+              row.spent,
+              row.standard,
+              row.instant,
+            ],
+            [30, 7, 6, 2, 4, 20, 10, 8, 3, 5],
+          );
+          assert.doesNotMatch(JSON.stringify(chart), /never_return|example.test|userId/);
+        }
+        await collections.energyLedger(db).deleteMany({ userId: sample });
+      },
+    );
     await t.test('bounds, mismatched requests and all-wallet deduction bypasses', async () => {
       await call('bulk', preview([a], 'grant', 0), 400);
       await call('bulk', preview([a], 'grant', 1.5), 400);
@@ -215,19 +365,17 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
       }));
       await collections.users(db).insertMany(more);
       await wallets.insertMany(
-        more
-          .slice(0, 50)
-          .map((u) => ({
-            _id: u._id,
-            username: '',
-            noteLimit: 30,
-            coins: 0,
-            energy: 20,
-            energyCap: 120,
-            createdAt: new Date(),
-            lastDailyGrantAt: null,
-            lastStandardSyncAt: null,
-          })),
+        more.slice(0, 50).map((u) => ({
+          _id: u._id,
+          username: '',
+          noteLimit: 30,
+          coins: 0,
+          energy: 20,
+          energyCap: 120,
+          createdAt: new Date(),
+          lastDailyGrantAt: null,
+          lastStandardSyncAt: null,
+        })),
       );
       const ids = more.slice(0, 50).map((u) => u._id);
       assert.equal((await call('users', { limit: 100 })).rows.length, 100);
