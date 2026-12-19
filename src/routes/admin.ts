@@ -1,3 +1,5 @@
+import { policy } from '../lib/controllerPolicy.js';
+import {operator,capabilities,charge,budgets,dailyKey} from '../lib/operatorPolicy.js';
 import { legacyDateTimeSchema } from '../lib/legacyDateTime.js';
 import { appendLedger } from '../lib/ledger.js';
 import { httpError } from '../lib/httpError.js';
@@ -24,13 +26,23 @@ import { insights, insightSchema } from '../lib/controllerInsights.js';
 const admin = new Hono();
 admin.use('*', requireAdmin);
 
+admin.get('/access',async c=>{
+  const actor=operator(c);
+  const now=new Date();
+  const used=actor.dailyCoins?(await budgets(await getDb()).findOne({_id:dailyKey(actor,now)}))?.used??0:null;
+  return c.json({operator:actor.id,role:actor.role,capabilities:capabilities(actor),policy:policy(),daily_budget:actor.dailyCoins??null,used,as_of:now});
+});
+
 admin.post('/campaigns', async c => {
   const input = campaignSchema.parse(await c.req.json());
-  return c.json(await campaign(await getDb(), input));
+  const actor=operator(c);
+  if(input.action==='publish'&&capabilities(actor).publishingPaused)return c.json({error:'publishing_paused'},403);
+  return c.json(await campaign(await getDb(), input,actor.id));
 });
 
 admin.post('/insights', async c => {
   const input = insightSchema.parse(await c.req.json());
+  if('user_id' in input&&!capabilities(operator(c)).history)return c.json({error:'operation_denied'},403);
   return c.json(await insights(await getDb(), input));
 });
 
@@ -43,7 +55,9 @@ admin.post('/users', async c => {
 
 admin.post('/bulk', async c => {
   const command = batchSchema.parse(await c.req.json());
-  return c.json(await handleBatch(await getDb(), command));
+  const actor=operator(c);
+  if(command.action==='commit'&&capabilities(actor).financePaused)return c.json({error:'finance_paused'},403);
+  return c.json(await handleBatch(await getDb(), command,actor));
 });
 
 // ---------------------------------------------------------------------------
@@ -145,6 +159,9 @@ const adjustSchema = z
 
 admin.post('/energy', async (c) => {
   const body = adjustSchema.parse(await c.req.json());
+  const actor=operator(c);
+  if(actor.role!=='owner'&&(!body.request_id||Math.abs(body.coins_delta)>1000 || Math.abs(body.energy_delta)>120 || !body.note?.trim()))
+    return c.json({error:'scoped_adjustment_requires_reason_and_limits'},400);
   const db = await getDb();
 
   let resolvedUserId = body.user_id;
@@ -162,9 +179,13 @@ admin.post('/energy', async (c) => {
   const result = await withTransaction(async (session) => {
     const col = collections.atomicUsers(db);
     const now = new Date();
-    const fingerprint = coinFingerprint('adjust', [body.coins_delta, body.energy_delta, body.note?.trim() || '']);
+    // Preserve owner receipts issued before scoped credentials existed.
+    const fingerprint = coinFingerprint('adjust', [body.coins_delta, body.energy_delta, body.note?.trim() || '',
+      ...(actor.role === 'owner' ? [] : [actor.id])]);
     const replay = await replayCoinOperation(db, userId, body.request_id, fingerprint, session);
     if (replay) return { newCoins: replay.coins, newEnergy: replay.energy };
+    if (actor.role !== 'owner' && !(await collections.users(db).findOne({ _id: userId }, { session, projection: { _id: 1 } })))
+      throw httpError('unknown_recipient', 409);
     let wallet = await col.findOne({ _id: userId }, { session });
     if (!wallet) {
       wallet = { _id: userId, username: '', noteLimit: NOTE_LIMIT.free, coins: 0, energy: 0, energyCap: 120,
@@ -176,8 +197,10 @@ admin.post('/energy', async (c) => {
     const curCoins = wallet?.coins ?? 0;
     const curEnergy = wallet?.energy ?? 0;
     const cap = wallet?.energyCap ?? 120;
+    if (actor.role !== 'owner' && curCoins + body.coins_delta < 0) throw httpError('insufficient_coins', 409);
     const newCoins = Math.max(0, curCoins + body.coins_delta);
     if (!Number.isSafeInteger(newCoins)) throw httpError('invalid_amount', 409);
+    await charge(db,session,actor,newCoins-curCoins,now);
     const newEnergy = Math.min(cap, Math.max(0, curEnergy + body.energy_delta));
 
     await col.updateOne(
@@ -220,7 +243,7 @@ admin.post('/energy', async (c) => {
 
   await logEvent(db, 'admin_energy_adjust', {
     userId,
-    meta: { coinsDelta: body.coins_delta, energyDelta: body.energy_delta, note: body.note },
+    meta: { operator:actor.id, coinsDelta: body.coins_delta, energyDelta: body.energy_delta, note: body.note },
   });
 
   return c.json({ ok: true, user_id: userId, coins: result.newCoins, energy: result.newEnergy });
@@ -233,13 +256,16 @@ admin.post('/energy', async (c) => {
 // these names). Internal storage is camelCase, per db/collections.ts.
 // ---------------------------------------------------------------------------
 function toWire(n: NotificationDoc) {
+  const now = new Date();
   return {
     id: n._id,
     type: n.type,
     subject: n.subject,
     description: n.description,
     priority: n.priority,
-    status: n.status,
+    status: n.expiresAt && n.expiresAt <= now ? 'expired' :
+      n.status === 'scheduled' && n.startsAt && n.startsAt <= now ? 'active' : n.status,
+    starts_at:n.startsAt?.toISOString()??null,
     action: n.action,
     action_url: n.actionUrl,
     icon: n.icon,
@@ -289,7 +315,7 @@ admin.get('/notifications', async (c) => {
     { createdAt: { $lt: createdAt! } },
     { createdAt: createdAt!, _id: { $lt: cursor.id } },
   ] } : {};
-  const candidates = await collections.notifications(db).find(filter)
+  const candidates = await collections.notifications(db).find({...filter,...(operator(c).role==='campaign'&&{targetAudience:'campaign'})})
     .sort({ createdAt: -1, _id: -1 }).limit(limit.data + 1).toArray();
   const rows = candidates.slice(0, limit.data);
   const counts = await deliveryCounts(db, rows.map((n) => n._id));
@@ -426,8 +452,12 @@ admin.patch('/notifications', async (c) => {
   const db = await getDb();
   if (Object.keys(fields).length === 0) return c.json({ error: 'no fields to update' }, 400);
 
+  const actor=operator(c);
+  const scoped=actor.role==='campaign';
+  if(scoped&&(Object.keys(fields).length!==1||!['resolved','expired'].includes(fields.status??'')))return c.json({error:'operation_denied'},403);
+  if(capabilities(actor).publishingPaused && (Object.keys(fields).length!==1 || !['resolved','expired'].includes(fields.status??'')))return c.json({error:'publishing_paused'},403);
   const result = await collections.notifications(db).findOneAndUpdate(
-    { _id: body.id, ...(Object.keys(fields).some(k => k !== 'status') || fields.status === 'active'
+    { _id: body.id, ...(scoped?{targetAudience:'campaign'}:{}), ...(Object.keys(fields).some(k => k !== 'status') || fields.status === 'active'
       ? { targetAudience: { $ne: 'campaign' } } : {}) },
     { $set: fields },
     { returnDocument: 'after' },

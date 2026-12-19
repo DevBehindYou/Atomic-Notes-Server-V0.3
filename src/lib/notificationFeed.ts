@@ -60,8 +60,8 @@ async function reachFilter(db: Db, userId: string, now: Date) {
     collections.users(db).findOne({ _id: userId }, { projection: { createdAt: 1 } }),
   ]);
   return {
-    status: 'active' as const,
     $and: [
+      { $or: [{ status: 'active' as const }, { status: 'scheduled' as const, targetAudience: 'campaign', startsAt: { $lte: now, $type: 'date' as const } }] },
       { $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] },
       {
         $or: [
@@ -133,12 +133,12 @@ export function toFeedWire({ notification: n, state }: FeedItem) {
     subject: n.subject,
     description: n.description,
     priority: n.priority,
-    status: n.status,
+    status: n.status === 'scheduled' ? 'active' : n.status,
     action: n.action,
     action_url: n.actionUrl,
     icon: n.icon,
     dismissible: n.dismissible,
-    created_at: n.createdAt.toISOString(),
+    created_at: (n.startsAt ?? n.createdAt).toISOString(),
     expires_at: n.expiresAt ? n.expiresAt.toISOString() : null,
     is_read: Boolean(state?.readAt),
     dismissed_at: state?.dismissedAt ? state.dismissedAt.toISOString() : null,

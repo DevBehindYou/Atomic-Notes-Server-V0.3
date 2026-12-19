@@ -140,15 +140,13 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
           (await call('users', { filter })).rows.map((u) => u.user_id),
           [a],
         );
-      await collections
-        .sessions(db)
-        .insertOne({
-          _id: 'never_return',
-          userId: a,
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 60000),
-          revoked: false,
-        });
+      await collections.sessions(db).insertOne({
+        _id: 'never_return',
+        userId: a,
+        createdAt: new Date(),
+        expiresAt: new Date(Date.now() + 60000),
+        revoked: false,
+      });
       const info = await call('insights', { user_id: a });
       assert.equal(info.sessions, 1);
       assert.doesNotMatch(JSON.stringify(info), /never_return|private|example.test/);
@@ -218,21 +216,19 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
           ['purchase', -4, 0, 'upgrade'],
           ['admin_adjust', 7, 0, 'never_return'],
         ] as const;
-        await collections
-          .energyLedger(db)
-          .insertMany(
-            data.map(([kind, coinsDelta, energyDelta, note]) => ({
-              _id: randomUUID(),
-              userId: sample,
-              createdAt: now,
-              kind,
-              coinsDelta,
-              energyDelta,
-              note,
-              resultingCoins: 0,
-              resultingEnergy: 0,
-            })),
-          );
+        await collections.energyLedger(db).insertMany(
+          data.map(([kind, coinsDelta, energyDelta, note]) => ({
+            _id: randomUUID(),
+            userId: sample,
+            createdAt: now,
+            kind,
+            coinsDelta,
+            energyDelta,
+            note,
+            resultingCoins: 0,
+            resultingEnergy: 0,
+          })),
+        );
         for (const days of [7, 30, 90]) {
           const chart = await call('insights', { days });
           assert.equal(chart.rows.length, days);
@@ -404,6 +400,129 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
       assert.equal(await wallets.countDocuments({ _id: { $in: ids }, coins: 200 }), 50);
       assert.equal(await collections.coinOperations(db).countDocuments({ requestId: p.request_id }), 50);
     });
+    await t.test(
+      'Scoped operators, scheduled visibility, cancellation, throttling and finance limits',
+      async () => {
+        const { feedFor, reachableNotification, toFeedWire } = await import('../src/lib/notificationFeed');
+        const roles = ['read', 'support', 'finance', 'campaign'];
+        const ops = roles.map((role) => ({ id: role, role, key: randomUUID(), dailyCoins: 6 }));
+        process.env.CONTROLLER_ACCESS_KEYS = JSON.stringify(ops);
+        async function as(
+          role: string,
+          path: string,
+          body?: object,
+          expected = 200,
+          method = body ? 'POST' : 'GET',
+        ) {
+          const resp = await app.request('/admin/' + path, {
+            method,
+            headers: {
+              'content-type': 'application/json',
+              'x-admin-api-key': ops.find((o) => o.role === role)?.key ?? 'invalid',
+              'x-role': 'owner',
+            },
+            body: body ? JSON.stringify(body) : undefined,
+          });
+          const data = (await resp.json()) as {
+            error?: string;
+            proof: string;
+            issued: number;
+            count: number;
+            role: string;
+            used: number;
+            policy: { version: string };
+            rows: { id: string }[];
+          };
+          assert.equal(resp.status, expected, role + ' ' + path + ' ' + data.error);
+          return data;
+        }
+        try {
+          for (const role of roles) {
+            const info = await as(role, 'access');
+            assert.equal(info.role, role);
+            assert.match(info.policy.version, /^[a-f0-9]{16}$/);
+            await as(role, 'controller/session-epoch', { revoked_before: Date.now() }, 403);
+            await as(role, 'notifications', {}, 403);
+          }
+          await as('unknown', 'access', undefined, 401);
+          await as('read', 'insights', { days: 7 });
+          await as('read', 'users', {}, 403);
+          await as('read', 'insights', { user_id: a }, 403);
+          await as('campaign', 'insights', { user_id: a }, 403);
+          await as('support', 'insights', { user_id: a });
+          await as('support', 'bulk', preview([a]), 403);
+          await as('campaign', 'energy', {}, 403);
+          await as('finance', 'campaigns', {}, 403);
+          const start = Date.now() + 3600000;
+          const draft = {
+            id: randomUUID(),
+            type: 'general',
+            priority: 'normal',
+            subject: 'Maintenance',
+            description: 'Test',
+            hours: 24,
+            dismissible: false,
+            starts_at: new Date(start).toISOString(),
+            audience: { scope: 'selected', ids: [a] },
+          };
+          const plan = { action: 'preview', draft };
+          for (const when of [Date.now() - 1, Date.now() + 91 * 86400000])
+            await as(
+              'campaign',
+              'campaigns',
+              { ...plan, draft: { ...draft, starts_at: new Date(when).toISOString() } },
+              409,
+            );
+          const { proof, issued } = await as('campaign', 'campaigns', plan);
+          const publish = { action: 'publish', draft, issued, proof };
+          await call('campaigns', publish, 409);
+          process.env.CONTROLLER_PAUSE_PUBLISHING = 'true';
+          await as('campaign', 'campaigns', publish, 403);
+          delete process.env.CONTROLLER_PAUSE_PUBLISHING;
+          await as('campaign', 'campaigns', publish);
+          await as('campaign', 'campaigns', publish);
+          assert.equal(await reachableNotification(db, a, draft.id, new Date(start - 1)), null);
+          assert.equal(await reachableNotification(db, b, draft.id, new Date(start)), null);
+          const due = (await feedFor(db, a, null, new Date(start))).find((x) => x.notification._id === draft.id);
+          assert.ok(due);
+          assert.equal(toFeedWire(due).status, 'active');
+          assert.equal(await reachableNotification(db, a, draft.id, new Date(start + 86400000)), null);
+          await as('campaign', 'notifications', { id: draft.id, subject: 'overwrite' }, 403, 'PATCH');
+          await as('campaign', 'notifications', { id: draft.id, status: 'expired' }, 200, 'PATCH');
+          assert.equal(await reachableNotification(db, a, draft.id, new Date(start)), null);
+          assert.equal(
+            (await db.collection('controller_campaign_limits').findOne({ _id: 'campaign' } as never))?.count,
+            1,
+          );
+          const p = preview([a], 'grant', 4);
+          await as('finance', 'bulk', p);
+          await call('bulk', commit(p.request_id), 409);
+          process.env.CONTROLLER_PAUSE_FINANCE = 'true';
+          await as('finance', 'bulk', commit(p.request_id), 403);
+          await as('finance', 'bulk', { action: 'recent' });
+          delete process.env.CONTROLLER_PAUSE_FINANCE;
+          const before = await balance(a);
+          await as('finance', 'bulk', commit(p.request_id));
+          await as('finance', 'bulk', commit(p.request_id));
+          assert.equal((await as('finance', 'access')).used, 4);
+          const entry = { user_id: a, request_id: randomUUID(), coins_delta: 3, note: 'test' };
+          assert.equal((await as('finance', 'energy', entry, 409)).error, 'daily_coin_budget_exceeded');
+          assert.equal(await balance(a), before + 4);
+          await as('finance', 'energy', { ...entry, coins_delta: 2 });
+          await as('finance', 'energy', { ...entry, coins_delta: 2 });
+          await call('energy', { ...entry, coins_delta: 2 }, 409);
+          await as('finance', 'energy', { ...entry, user_id: randomUUID(), request_id: randomUUID() }, 409);
+          assert.equal((await as('finance', 'access')).used, 6);
+          assert.equal(await balance(a), before + 6);
+          process.env.CONTROLLER_ACCESS_KEYS = JSON.stringify([{ ...ops[0], role: 'invalid' }]);
+          await as('read', 'access', undefined, 401);
+        } finally {
+          delete process.env.CONTROLLER_ACCESS_KEYS;
+          delete process.env.CONTROLLER_PAUSE_FINANCE;
+          delete process.env.CONTROLLER_PAUSE_PUBLISHING;
+        }
+      },
+    );
   } finally {
     if (owned) await db.dropDatabase();
     await closeDb();
