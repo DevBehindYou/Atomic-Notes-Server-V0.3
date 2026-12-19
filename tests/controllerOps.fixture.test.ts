@@ -36,6 +36,8 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
       const result = (await res.json()) as {
         rows: Array<{
           user_id: string;
+          direct_request?: string;
+          request_id: string;
           before: number;
           skip: string | null;
           total_notes: number;
@@ -62,6 +64,12 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         state: string;
         error: string;
         preview_only: boolean;
+        requires_review: boolean;
+        decision: string;
+        reversal_of: string;
+        reversed_by: string;
+        version: number;
+        items: { content: { subject: string } }[];
         next_cursor: string | null;
       };
       assert.equal(res.status, status, JSON.stringify(result).slice(0, 240));
@@ -326,6 +334,93 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         .updateOne({ _id: expired.request_id }, { $set: { expires_at: new Date(0) } });
       assert.equal((await call('bulk', commit(expired.request_id), 409)).error, 'preview_expired');
     });
+    const reviewer = randomUUID();
+    process.env.CONTROLLER_ACCESS_KEYS = JSON.stringify([
+      { id: 'reviewer', role: 'finance', key: reviewer, dailyCoins: 50 },
+    ]);
+    async function review(input: object, status = 200) {
+      const r = await app.request('/admin/bulk', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-admin-api-key': reviewer },
+        body: JSON.stringify(input),
+      });
+      assert.equal(r.status, status);
+      return (await r.json()) as { decision: string; rows: { request_id: string }[] };
+    }
+    const reverse = (original: string) => ({
+      action: 'reverse',
+      original,
+      request_id: randomUUID(),
+      reason: 'Correct duplicate allocation',
+    });
+    async function approve(request_id: string) {
+      await call('bulk', commit(request_id), 409);
+      await review({ action: 'approve', request_id }, 409);
+      await call('bulk', { action: 'submit', request_id });
+      await call('bulk', { action: 'approve', request_id }, 409);
+      assert.ok((await review({ action: 'pending' })).rows.some((row) => row.request_id === request_id));
+      assert.equal((await review({ action: 'approve', request_id })).decision, 'approved');
+      await review({ action: 'reject', request_id }, 409);
+      await review(commit(request_id), 409);
+    }
+    await t.test('private content drafts enforce revisions and cannot store recipient membership', async () => {
+      const content = {
+        id: randomUUID(),
+        type: 'general',
+        priority: 'normal',
+        subject: 'Draft',
+        description: '',
+        hours: 24,
+        dismissible: true,
+      };
+      const save = { action: 'save', version: 0, content };
+      await call('drafts', { ...save, content: { ...content, audience: { scope: 'all' } } }, 400);
+      const first = await call('drafts', save);
+      assert.equal(first.version, 1);
+      await call('drafts', save, 409);
+      const changed = await call('drafts', { ...save, version: 1, content: { ...content, subject: 'Updated' } });
+      assert.equal(changed.items.length, 1);
+      assert.equal((await call('drafts', { action: 'list' })).items[0].content.subject, 'Updated');
+      await call('drafts', { action: 'discard', id: content.id, version: 1 }, 409);
+      assert.equal((await call('drafts', { action: 'discard', id: content.id, version: 2 })).items.length, 0);
+    });
+    await t.test('rejected and stale corrections fail closed, original receipt and wallet survive', async () => {
+      const before = await balance(b);
+      const plan = await call('bulk', preview([b], 'grant', 5));
+      await call('bulk', commit(plan.request_id));
+      const undo = await call('bulk', reverse(plan.request_id));
+      assert.equal(undo.requires_review, true);
+      await call('bulk', { action: 'submit', request_id: undo.request_id });
+      await review({ action: 'reject', request_id: undo.request_id });
+      await call('bulk', commit(undo.request_id), 409);
+      const second = await call('bulk', reverse(plan.request_id));
+      await approve(second.request_id);
+      const other = await call('bulk', preview([b], 'deduct', 1));
+      await call('bulk', commit(other.request_id));
+      await call('bulk', commit(second.request_id), 409);
+      await call('bulk', reverse(plan.request_id), 409);
+      assert.equal(await balance(b), before + 4);
+    });
+    await t.test('direct coin-only receipts reverse once and retain the original ledger', async () => {
+      const before = await balance(b),
+        request_id = randomUUID();
+      const payload = { user_id: b, coins_delta: 6, request_id };
+      await call('energy', payload);
+      await call('energy', payload);
+      const list = await call('bulk', { action: 'recent' });
+      const entries = list.rows.filter((r) => r.direct_request === request_id);
+      assert.equal(entries.length, 1);
+      const undo = await call('bulk', reverse(entries[0].request_id));
+      await approve(undo.request_id);
+      await call('bulk', commit(undo.request_id));
+      assert.equal(await balance(b), before);
+      assert.equal(
+        await collections.energyLedger(db).countDocuments({ reversesCoinOperationId: b + ':' + request_id }),
+        1,
+      );
+      await call('energy', payload);
+      assert.equal(await balance(b), before);
+    });
     await t.test('migrated coin lots expire and spend exactly once', async () => {
       const id = users[3]._id;
       await wallets.updateOne({ _id: id }, { $set: { coinLotsVersion: 1 } });
@@ -346,10 +441,47 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
       await call('bulk', commit(plan.request_id));
       assert.equal(await balance(id), 32);
       assert.equal((await collections.coinLots(db).findOne({ _id: id + ':1' }))!.remaining, 32);
+      const savedLot = await collections.coinLots(db).findOne({ _id: id + ':1' });
+      const restore = await call('bulk', reverse(plan.request_id));
+      await approve(restore.request_id);
+      const staffConfig = process.env.CONTROLLER_ACCESS_KEYS;
+      process.env.CONTROLLER_ACCESS_KEYS = '[]';
+      assert.equal((await call('bulk',commit(restore.request_id),409)).error,'independent_approval_required');
+      assert.equal(await balance(id),32);
+      process.env.CONTROLLER_ACCESS_KEYS = staffConfig;
+      await call('bulk', commit(restore.request_id));
+      const restored = await collections.coinLots(db).findOne({ _id: id + ':1' });
+      assert.equal(restored?.remaining, 40);
+      assert.deepEqual(restored?.expiresAt, savedLot?.expiresAt);
       const credit = await call('bulk', preview([id]));
       await call('bulk', commit(credit.request_id));
-      assert.equal(await balance(id), 42);
+      assert.equal(await balance(id), 50);
       assert.equal((await collections.coinLots(db).findOne({ _id: id + ':' + credit.request_id }))!.remaining, 10);
+    });
+    await t.test('grant reversal debits only the linked lot and cannot be repeated', async () => {
+      const id = users[3]._id;
+      const grant = await call('bulk', preview([id], 'grant', 7));
+      const receipt = await call('bulk', commit(grant.request_id));
+      const undo = await call('bulk', reverse(grant.request_id));
+      const other = await call('bulk', reverse(grant.request_id));
+      await approve(undo.request_id);
+      await approve(other.request_id);
+      await Promise.all([call('bulk', commit(undo.request_id)), call('bulk', commit(undo.request_id))]);
+      await call('bulk', commit(other.request_id), 409);
+      await call('bulk', reverse(receipt.request_id), 409);
+      await call('bulk', reverse(undo.request_id), 409);
+      assert.equal(
+        (await call('bulk', { action: 'status', request_id: receipt.request_id })).reversed_by,
+        undo.request_id,
+      );
+      assert.equal(await balance(id), 50);
+      assert.equal((await collections.coinLots(db).findOne({ _id: id + ':' + receipt.request_id }))?.remaining, 0);
+      assert.equal(
+        await collections
+          .energyLedger(db)
+          .countDocuments({ reversesCoinOperationId: id + ':' + receipt.request_id }),
+        1,
+      );
     });
     await t.test('full 50-wallet batch, large audience refusal and exact spending ceiling', async () => {
       const more = Array.from({ length: 970 }, (_, i) => ({
@@ -395,6 +527,7 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
       await call('bulk', preview(ids, 'grant', 201), 409);
       const p = await call('bulk', preview(ids, 'grant', 200));
       assert.equal(p.total, 10000);
+      await approve(p.request_id);
       const paid = await call('bulk', commit(p.request_id));
       assert.equal(paid.state, 'completed');
       assert.equal(await wallets.countDocuments({ _id: { $in: ids }, coins: 200 }), 50);
@@ -447,6 +580,14 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
           await as('unknown', 'access', undefined, 401);
           await as('read', 'insights', { days: 7 });
           await as('read', 'users', {}, 403);
+          await as('finance', 'drafts', { action: 'list' }, 403);
+          const shelf = (await as('campaign', 'drafts', { action: 'list' })) as unknown as {
+            version: number;
+            items: object[];
+          };
+          assert.equal(shelf.version, 0);
+          assert.equal(shelf.items.length, 0);
+          await call('energy', { user_id: a, coins_delta: 1001, request_id: randomUUID() }, 409);
           await as('read', 'insights', { user_id: a }, 403);
           await as('campaign', 'insights', { user_id: a }, 403);
           await as('support', 'insights', { user_id: a });

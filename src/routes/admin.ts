@@ -1,3 +1,4 @@
+import {draftSchema,manageDrafts} from '../lib/inboxCampaign.js';
 import { policy } from '../lib/controllerPolicy.js';
 import {operator,capabilities,charge,budgets,dailyKey} from '../lib/operatorPolicy.js';
 import { legacyDateTimeSchema } from '../lib/legacyDateTime.js';
@@ -12,7 +13,7 @@ import { collections, type NotificationDoc } from '../db/collections.js';
 import { requireAdmin } from '../middleware/adminAuth.js';
 import { computeControllerStats } from '../lib/adminStats.js';
 import { directorySchema, listUsers } from '../lib/adminDirectory.js';
-import { batchSchema, handleBatch } from '../lib/controllerBatches.js';
+import { batchSchema, handleBatch, recordDirectReceipt } from '../lib/controllerBatches.js';
 import { logEvent } from '../lib/logs.js';
 import { getEnvIssues } from '../lib/env.js';
 import { NOTE_LIMIT } from '../lib/energy.js';
@@ -31,6 +32,11 @@ admin.get('/access',async c=>{
   const now=new Date();
   const used=actor.dailyCoins?(await budgets(await getDb()).findOne({_id:dailyKey(actor,now)}))?.used??0:null;
   return c.json({operator:actor.id,role:actor.role,capabilities:capabilities(actor),policy:policy(),daily_budget:actor.dailyCoins??null,used,as_of:now});
+});
+
+admin.post('/drafts',async c=>{
+ const input=draftSchema.parse(await c.req.json());
+ return c.json(await manageDrafts(await getDb(),operator(c).id,input));
 });
 
 admin.post('/campaigns', async c => {
@@ -56,7 +62,7 @@ admin.post('/users', async c => {
 admin.post('/bulk', async c => {
   const command = batchSchema.parse(await c.req.json());
   const actor=operator(c);
-  if(command.action==='commit'&&capabilities(actor).financePaused)return c.json({error:'finance_paused'},403);
+  if(['commit','approve','submit'].includes(command.action)&&capabilities(actor).financePaused)return c.json({error:'finance_paused'},403);
   return c.json(await handleBatch(await getDb(), command,actor));
 });
 
@@ -184,6 +190,7 @@ admin.post('/energy', async (c) => {
       ...(actor.role === 'owner' ? [] : [actor.id])]);
     const replay = await replayCoinOperation(db, userId, body.request_id, fingerprint, session);
     if (replay) return { newCoins: replay.coins, newEnergy: replay.energy };
+    if (Math.abs(body.coins_delta) > 1000) throw httpError('individual_limit_exceeded', 409);
     if (actor.role !== 'owner' && !(await collections.users(db).findOne({ _id: userId }, { session, projection: { _id: 1 } })))
       throw httpError('unknown_recipient', 409);
     let wallet = await col.findOne({ _id: userId }, { session });
@@ -223,6 +230,11 @@ admin.post('/energy', async (c) => {
     const operationId = body.request_id ? coinOperationId(userId, body.request_id) : undefined;
     if (newCoins > curCoins) await creditCoinLot(db, wallet, newCoins - curCoins, operationId!, session, now);
     await recordCoinOperation(db, { ...wallet, coins: newCoins, energy: newEnergy }, body.request_id, fingerprint, allocations, session, now);
+    if (body.request_id && !body.energy_delta && newCoins !== curCoins) {
+      await recordDirectReceipt(db, session, actor, {
+        userId, requestId: body.request_id, before: curCoins, after: newCoins, now, fingerprint,
+      });
+    }
     await appendLedger(db, session,
       {
         _id: randomUUID(),

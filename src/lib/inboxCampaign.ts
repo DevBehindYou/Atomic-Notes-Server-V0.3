@@ -53,6 +53,47 @@ const draft = z
       .optional(),
   })
   .strict();
+// Save only content. Recipients and review proofs never enter the reusable draft.
+const content = draft
+  .omit({ audience: true })
+  .extend({
+    subject: z.string().trim().max(100),
+    description: z.string().trim().max(800),
+  })
+  .refine((v) => Boolean(v.subject || v.description), 'Add a title or message');
+const version = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+export const draftSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('list') }).strict(),
+  z.object({ action: z.literal('save'), content, version }).strict(),
+  z.object({ action: z.literal('discard'), id: z.guid(), version }).strict(),
+]);
+type PersonalDrafts = {
+  _id: string;
+  version: number;
+  items: Array<{ updated: Date; content: z.infer<typeof content> }>;
+};
+export async function manageDrafts(db: Db, actor: string, input: z.infer<typeof draftSchema>) {
+  const shelf = db.collection<PersonalDrafts>('controller_inbox_drafts');
+  const current = await shelf.findOne({ _id: actor });
+  const { items, version } = current ?? { items: [], version: 0 };
+  if (input.action === 'list') return { items, version };
+  if (version !== input.version) throw httpError('draft_changed', 409);
+  const id = input.action === 'save' ? input.content.id : input.id;
+  const next = items.filter((r) => r.content.id !== id);
+  if (input.action === 'save') next.unshift({ content: input.content, updated: new Date() });
+  else if (next.length === items.length) throw httpError('draft_changed', 409);
+  if (next.length > 12) throw httpError('draft_limit', 409);
+  const data = { items: next, version: version + 1 };
+  try {
+    const result = await shelf.updateOne({ _id: actor, version }, { $set: data }, { upsert: !current });
+    if (!result.matchedCount && !result.upsertedCount) throw httpError('draft_changed', 409);
+  } catch (error) {
+    if ((error as { code?: number }).code === 11000) throw httpError('draft_changed', 409);
+    throw error;
+  }
+  return data;
+}
+
 export const campaignSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('preview'), draft }).strict(),
   z
@@ -74,7 +115,7 @@ type Receipt = {
   published: Date;
 };
 
-// No draft persistence or recipient addresses outside the authenticated response.
+// Publication is independent of the personal draft shelf.
 // Recompute the same bounded cohort on publish and reject stale or modified reviews.
 export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, actor = 'owner') {
   const d = input.draft,
