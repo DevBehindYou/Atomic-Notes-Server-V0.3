@@ -1,3 +1,5 @@
+import { policy } from './controllerPolicy.js';
+import { charge, owner, type Operator } from './operatorPolicy.js';
 import { randomUUID } from 'node:crypto';
 import type { ClientSession, Db } from 'mongodb';
 import { z } from 'zod';
@@ -44,6 +46,8 @@ export const batchSchema = z.union([
 
 type Recipient = { user_id: string; email: string; before: number; after: number; skip: string | null };
 type Batch = {
+  operator?: string;
+  policyVersion?: string;
   _id: string;
   fingerprint: string;
   created: Date;
@@ -66,6 +70,8 @@ const snapshot = { readConcern: { level: 'snapshot' as const }, writeConcern: { 
 function summary(b: Batch) {
   return {
     request_id: b._id,
+    operator: b.operator ?? 'owner',
+    policy_version: b.policyVersion ?? null,
     operation: b.operation,
     scope: b.scope,
     amount: b.amount,
@@ -130,7 +136,7 @@ async function coversAll(db: Db, session: ClientSession, scope: Batch['scope'], 
   return outside.length === 0;
 }
 
-async function plan(db: Db, body: z.infer<typeof preview>): Promise<Batch> {
+async function plan(db: Db, body: z.infer<typeof preview>, actor: Operator): Promise<Batch> {
   const col = batches(db);
   const ids = body.user_ids ? [...new Set(body.user_ids)].sort() : undefined;
   const fingerprint = coinFingerprint('batch', [
@@ -143,7 +149,8 @@ async function plan(db: Db, body: z.infer<typeof preview>): Promise<Batch> {
     body.filter,
   ]);
   const match = (saved: Batch) => {
-    if (saved.fingerprint !== fingerprint) throw httpError('request_id_conflict', 409);
+    if ((saved.operator ?? 'owner') !== actor.id || saved.fingerprint !== fingerprint)
+      throw httpError('request_id_conflict', 409);
     return saved;
   };
   // Only abandoned previews expire. Final receipts have no TTL field.
@@ -153,7 +160,12 @@ async function plan(db: Db, body: z.infer<typeof preview>): Promise<Batch> {
     return await withTransaction(async (session) => {
       const saved = await col.findOne({ _id: body.request_id }, { session });
       if (saved) return match(saved);
-      const page = await listUsers(db, session, { limit: 100, filter: body.filter ?? 'all', q: body.q ?? '' }, ids);
+      const page = await listUsers(
+        db,
+        session,
+        { limit: 100, filter: body.filter ?? 'all', q: body.q ?? '' },
+        ids,
+      );
       if (page.next_cursor || page.rows.length > MAX_USERS) throw httpError('limit_exceeded', 409);
       if (ids && page.rows.length !== ids.length) throw httpError('unknown_recipient', 409);
       const rows = page.rows.map((u) => {
@@ -178,6 +190,8 @@ async function plan(db: Db, body: z.infer<typeof preview>): Promise<Batch> {
           rows.map((r) => r.user_id),
         ));
       const batch: Batch = {
+        operator: actor.id,
+        policyVersion: policy().version,
         _id: body.request_id,
         request_id: body.request_id,
         fingerprint,
@@ -205,11 +219,11 @@ async function plan(db: Db, body: z.infer<typeof preview>): Promise<Batch> {
   }
 }
 
-async function settle(db: Db, requestId: string): Promise<Batch> {
+async function settle(db: Db, requestId: string, actor: Operator): Promise<Batch> {
   return withTransaction(async (session) => {
     const col = batches(db);
     const b = await col.findOne({ _id: requestId }, { session });
-    if (!b) throw httpError('batch_not_found', 409);
+    if (!b || (b.operator ?? 'owner') !== actor.id) throw httpError('batch_not_found', 409);
     if (b.state === 'completed') return b;
     const now = new Date();
     if (b.expires_at <= now) throw httpError('preview_expired', 409);
@@ -217,6 +231,8 @@ async function settle(db: Db, requestId: string): Promise<Batch> {
     if (b.operation === 'deduct' && (b.preview_only || (await coversAll(db, session, b.scope, ids)))) {
       throw httpError('all_deductions_preview_only', 409);
     }
+    if (b.policyVersion && b.policyVersion !== policy().version) throw httpError('stale_preview', 409);
+    await charge(db, session, actor, b.total, now);
     if (!b.total) throw httpError('no_eligible_users', 409);
     // Claim the exact snapshot first. A concurrent commit conflicts here and
     // Mongo retries it against the completed receipt instead of paying twice.
@@ -278,14 +294,18 @@ async function settle(db: Db, requestId: string): Promise<Batch> {
   }, snapshot);
 }
 
-export async function handleBatch(db: Db, body: z.infer<typeof batchSchema>) {
+export async function handleBatch(db: Db, body: z.infer<typeof batchSchema>, actor: Operator = owner) {
   if (body.action === 'recent') {
-    const recent = await batches(db).find().sort({ created: -1 }).limit(20).toArray();
+    const recent = await batches(db)
+      .find(actor.role === 'owner' ? {} : { operator: actor.id })
+      .sort({ created: -1 })
+      .limit(20)
+      .toArray();
     return { rows: recent.map(summary) };
   }
-  if (body.action === 'preview') return detail(db, await plan(db, body));
-  if (body.action === 'commit') return detail(db, await settle(db, body.request_id));
+  if (body.action === 'preview') return detail(db, await plan(db, body, actor));
+  if (body.action === 'commit') return detail(db, await settle(db, body.request_id, actor));
   const stored = await batches(db).findOne({ _id: body.request_id });
-  if (!stored) throw httpError('batch_not_found', 409);
+  if (!stored || (actor.role !== 'owner' && stored.operator !== actor.id)) throw httpError('batch_not_found', 409);
   return detail(db, stored);
 }

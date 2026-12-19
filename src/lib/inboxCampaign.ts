@@ -45,6 +45,7 @@ const draft = z
     subject: z.string().trim().min(1).max(100),
     description: z.string().trim().min(1).max(800),
     dismissible: z.boolean(),
+    starts_at: z.iso.datetime({ precision: 3 }).optional(),
     hours: z.union([z.literal(24), z.literal(72), z.literal(168), z.literal(720)]),
     button: z
       .object({ label: z.string().trim().min(1).max(40), url: link })
@@ -63,11 +64,19 @@ export const campaignSchema = z.discriminatedUnion('action', [
     })
     .strict(),
 ]);
-type Receipt = { _id: string; proof: string; digest: string; count: number; published: Date };
+type Receipt = {
+  operator?: string;
+  startsAt?: Date;
+  _id: string;
+  proof: string;
+  digest: string;
+  count: number;
+  published: Date;
+};
 
 // No draft persistence or recipient addresses outside the authenticated response.
 // Recompute the same bounded cohort on publish and reject stale or modified reviews.
-export async function campaign(db: Db, input: z.infer<typeof campaignSchema>) {
+export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, actor = 'owner') {
   const d = input.draft,
     a = d.audience;
   if (a.scope === 'filtered' && !a.q && a.filter === 'all') throw httpError('choose_audience', 409);
@@ -77,9 +86,14 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>) {
     .update(JSON.stringify([d, issued]))
     .digest('hex');
   const saved = (row: Receipt) => {
-    if (input.action !== 'publish' || row.proof !== input.proof || row.digest !== digest)
+    if (
+      (row.operator ?? 'owner') !== actor ||
+      input.action !== 'publish' ||
+      row.proof !== input.proof ||
+      row.digest !== digest
+    )
       throw httpError('request_id_conflict', 409);
-    return { id: d.id, count: row.count, published: row.published };
+    return { id: d.id, count: row.count, published: row.published, starts_at: row.startsAt ?? null };
   };
   try {
     return await withTransaction(
@@ -87,6 +101,9 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>) {
         const existing = await receipts.findOne({ _id: d.id }, { session });
         if (existing) return saved(existing);
         if (issued > Date.now() || Date.now() - issued > 600000) throw httpError('review_expired', 409);
+        const start = d.starts_at ? new Date(d.starts_at) : undefined;
+        if (start && (start.getTime() <= Date.now() || start.getTime() > issued + 90 * 86400000))
+          throw httpError('invalid_schedule', 409);
         const ids = a.scope === 'selected' ? [...new Set(a.ids)] : undefined;
         const page = await listUsers(
           db,
@@ -99,12 +116,30 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>) {
           throw httpError('unknown_recipient', 409);
         const recipients = page.rows.map((r) => ({ user_id: r.user_id, email: r.email }));
         const proof = createHmac('sha256', process.env.ADMIN_API_KEY!)
-          .update(JSON.stringify(['inbox-v1', d, issued, recipients]))
+          .update(JSON.stringify(['inbox-v2', actor, d, issued, recipients]))
           .digest('hex');
         if (input.action === 'preview') return { recipients, issued, proof };
         if (input.proof !== proof) throw httpError('stale_review', 409);
         const now = new Date();
-        const record = { _id: d.id, proof, digest, count: recipients.length, published: now };
+        if (start && start <= now) throw httpError('invalid_schedule', 409);
+        const record = {
+          operator: actor,
+          ...(start && { startsAt: start }),
+          _id: d.id,
+          proof,
+          digest,
+          count: recipients.length,
+          published: now,
+        };
+        // One counter document per operator. A receipt replay never consumes another slot.
+        const counters = db.collection<{ _id: string; window: number; count: number }>(
+          'controller_campaign_limits',
+        );
+        const window = Math.floor(now.getTime() / 60000);
+        const counter = await counters.findOne({ _id: actor }, { session });
+        const count = (counter?.window === window ? counter.count : 0) + 1;
+        if (count > 5) throw httpError('campaign_rate_limit', 429);
+        await counters.updateOne({ _id: actor }, { $set: { window, count } }, { session, upsert: true });
         await receipts.insertOne(record, { session });
         await collections.notifications(db).insertOne(
           {
@@ -113,7 +148,8 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>) {
             description: d.description,
             type: d.type,
             priority: d.priority,
-            status: 'active',
+            status: start ? 'scheduled' : 'active',
+            ...(start && { startsAt: start }),
             dismissible: d.dismissible,
             action: d.button?.label ?? null,
             actionUrl: d.button?.url ?? null,
@@ -122,8 +158,8 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>) {
             icon: null,
             minAppVersion: null,
             maxAppVersion: null,
-            createdAt: now,
-            expiresAt: new Date(now.getTime() + d.hours * 3600000),
+            createdAt: start ?? now,
+            expiresAt: new Date((start ?? now).getTime() + d.hours * 3600000),
           },
           { session },
         );

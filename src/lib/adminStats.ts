@@ -46,7 +46,10 @@ export async function computeControllerStats(db: Db) {
           { $ifNull: [{ $arrayElemAt: ['$spendable.coins', 0] }, 0] }, '$coins'] } }, energy: { $sum: '$energy' } } },
       ])
       .toArray(),
-    collections.notifications(db).countDocuments({ status: 'active' }),
+    collections.notifications(db).countDocuments({ $and: [
+      { $or: [{status:'active'}, {status:'scheduled',targetAudience:'campaign',startsAt:{$type:'date',$lte:new Date()}}] },
+      { $or: [{expiresAt:null},{expiresAt:{$gt:new Date()}}] },
+    ] }),
     controllerLedgerStatistics(db),
   ]);
 
