@@ -6,9 +6,33 @@ import { httpError } from './httpError.js';
 
 export const insightSchema = z.union([
   z.object({ days: z.union([z.literal(7), z.literal(30), z.literal(90)]) }).strict(),
+  z.object({ hours: z.literal(24) }).strict(),
+  z.object({ from: z.iso.date(), through: z.iso.date() }).strict(),
   z.object({ user_id: z.guid() }).strict(),
 ]);
 const day = 86400000;
+function interval(query: Exclude<z.infer<typeof insightSchema>, { user_id: string }>, now: Date) {
+  const end = +now + 1; // inclusive millisecond at the snapshot boundary
+  const today = Math.floor(+now / day) * day;
+  const unit = 'hours' in query ? 3600000 : day;
+  const start =
+    'hours' in query ? end - day : 'days' in query ? today - (query.days - 1) * day : Date.parse(query.from);
+  const last = 'through' in query ? Date.parse(query.through) : today;
+  if (
+    !Number.isFinite(start + last) ||
+    last > today ||
+    last < start ||
+    last - start >= 90 * day ||
+    start < 0
+  )
+    throw httpError('invalid_interval', 409);
+  const stop = Math.min(end, last + day);
+  const count = Math.ceil((stop - start) / unit);
+  // Yesterday's comparison for today ends at the same UTC time of day.
+  const prior = start - count * unit;
+  const priorStop = prior + (stop - start);
+  return { start, stop, unit, count, prior, priorStop };
+}
 export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
   return withTransaction(
     async (session) => {
@@ -20,7 +44,29 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
           throw httpError('unknown_recipient', 409);
         const wallet = await collections
           .atomicUsers(db)
-          .findOne({ _id: id }, { ...opts, projection: { lastDailyGrantAt: 1, lastStandardSyncAt: 1 } });
+          .findOne(
+            { _id: id },
+            { ...opts, projection: { lastDailyGrantAt: 1, lastStandardSyncAt: 1, coinLotsVersion: 1 } },
+          );
+        const expiring =
+          wallet?.coinLotsVersion === 1
+            ? await collections
+                .coinLots(db)
+                .aggregate<{ amount: number; first: Date }>(
+                  [
+                    {
+                      $match: {
+                        userId: id,
+                        remaining: { $gt: 0 },
+                        expiresAt: { $gt: now, $lte: new Date(+now + 7 * day) },
+                      },
+                    },
+                    { $group: { _id: null, amount: { $sum: '$remaining' }, first: { $min: '$expiresAt' } } },
+                  ],
+                  opts,
+                )
+                .next()
+            : null;
         const sessions = await collections
           .sessions(db)
           .countDocuments({ userId: id, revoked: false, expiresAt: { $gt: now } }, opts);
@@ -49,15 +95,22 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
           .toArray();
         return {
           sessions,
+          expiring_7: expiring?.amount ?? 0,
+          next_expiry: expiring?.first ?? null,
           signIn: signIn?.createdAt ?? null,
           grant: wallet?.lastDailyGrantAt ?? null,
           sync: wallet?.lastStandardSyncAt ?? null,
           rows,
         };
       }
-      const from = new Date(Math.floor(now.getTime() / day) * day - (query.days - 1) * day);
-      const range = { createdAt: { $gte: from, $lte: now } };
-      const bucket = { $dateToString: { date: '$createdAt', format: '%Y-%m-%d', timezone: 'UTC' } };
+      const { start, stop, prior, priorStop, count, unit } = interval(query, now);
+      const range = {
+        $or: [
+          { createdAt: { $gte: new Date(prior), $lt: new Date(priorStop) } },
+          { createdAt: { $gte: new Date(start), $lt: new Date(stop) } },
+        ],
+      };
+      const bucket = { $floor: { $divide: [{ $subtract: ['$createdAt', new Date(prior)] }, unit] } };
       const out = (field: string) => ({ $max: [0, { $multiply: [field, -1] }] });
       const spend = (label: string) => ({
         $sum: {
@@ -78,9 +131,19 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
                 converted: { $sum: { $cond: [{ $eq: ['$kind', 'convert'] }, out('$coinsDelta'), 0] } },
                 expired: { $sum: { $cond: [{ $eq: ['$reason', 'coin_expired'] }, out('$coinsDelta'), 0] } },
                 upgrades: { $sum: { $cond: [{ $eq: ['$kind', 'purchase'] }, out('$coinsDelta'), 0] } },
+                restored: {
+                  $sum: {
+                    $cond: [{ $eq: ['$reason', 'controller_reversal'] }, { $max: [0, '$coinsDelta'] }, 0],
+                  },
+                },
+                reclaimed: {
+                  $sum: { $cond: [{ $eq: ['$reason', 'controller_reversal'] }, out('$coinsDelta'), 0] },
+                },
                 received: { $sum: { $max: [0, '$energyDelta'] } },
                 spent: { $sum: out('$energyDelta') },
-                daily: { $sum: { $cond: [{ $eq: ['$kind', 'daily_grant'] }, { $max: [0, '$energyDelta'] }, 0] } },
+                daily: {
+                  $sum: { $cond: [{ $eq: ['$kind', 'daily_grant'] }, { $max: [0, '$energyDelta'] }, 0] },
+                },
                 instant: spend('Instant sync'),
                 standard: spend('Standard sync'),
               },
@@ -107,26 +170,40 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
       const archived = !!(await db
         .collection('ledger_history_archives')
         .findOne({}, { ...opts, projection: { _id: 1 } }));
-      const rows = Array.from({ length: query.days }, (_, i) => {
-        const date = new Date(from.getTime() + i * day).toISOString().slice(0, 10);
-        const entry = movement.find((v) => v._id === date);
-        return {
-          date,
-          joined: growth.find((v) => v._id === date)?.joined ?? 0,
-          events: entry?.events ?? 0,
-          credited: entry?.credited ?? 0,
-          debited: entry?.debited ?? 0,
-          converted: entry?.converted ?? 0,
-          expired: entry?.expired ?? 0,
-          upgrades: entry?.upgrades ?? 0,
-          received: entry?.received ?? 0,
-          spent: entry?.spent ?? 0,
-          daily: entry?.daily ?? 0,
-          instant: entry?.instant ?? 0,
-          standard: entry?.standard ?? 0,
-        };
-      });
-      return { rows, tiers, archived, as_of: now };
+      const ledger = new Map(movement.map((r) => [r._id, r]));
+      const accounts = new Map(growth.map((r) => [r._id, r.joined]));
+      const series = (offset: number) =>
+        Array.from({ length: count }, (_, i) => {
+          const key = offset + i;
+          const iso = new Date(prior + key * unit).toISOString();
+          const entry = ledger.get(key);
+          return {
+            date: unit === day ? iso.slice(0, 10) : iso,
+            joined: accounts.get(key) ?? 0,
+            restored: entry?.restored ?? 0,
+            reclaimed: entry?.reclaimed ?? 0,
+            events: entry?.events ?? 0,
+            credited: entry?.credited ?? 0,
+            debited: entry?.debited ?? 0,
+            converted: entry?.converted ?? 0,
+            expired: entry?.expired ?? 0,
+            upgrades: entry?.upgrades ?? 0,
+            received: entry?.received ?? 0,
+            spent: entry?.spent ?? 0,
+            daily: entry?.daily ?? 0,
+            instant: entry?.instant ?? 0,
+            standard: entry?.standard ?? 0,
+          };
+        });
+      return {
+        rows: series(count),
+        previous: series(0),
+        tiers,
+        archived,
+        as_of: now,
+        through: new Date(stop - 1),
+        previous_through: new Date(priorStop - 1),
+      };
     },
     { readConcern: { level: 'snapshot' } },
   );

@@ -13,6 +13,9 @@ export const directoryFilter = z.enum([
   'joined_7',
   'joined_30',
   'grant_7',
+  'active_session',
+  'expiring_7',
+  'sync_7',
   'low_energy',
   'zero_coins',
   'upgraded',
@@ -66,7 +69,10 @@ type Profile = {
   _id: string;
   email: string;
   createdAt: Date;
-  wallet?: Pick<AtomicUserDoc, 'username' | 'coins' | 'energy' | 'energyCap' | 'noteLimit' | 'coinLotsVersion'>;
+  wallet?: Pick<
+    AtomicUserDoc,
+    'username' | 'coins' | 'energy' | 'energyCap' | 'noteLimit' | 'coinLotsVersion'
+  >;
   hasVault: boolean;
   totalNotes: number;
   spendable: number;
@@ -125,15 +131,42 @@ export async function listUsers(
           { $match: { 'joined.0': { $exists: true } } },
         );
     }
+    if (filter === 'active_session') {
+      pipeline.push(
+        {
+          $lookup: {
+            from: 'sessions',
+            localField: '_id',
+            foreignField: 'userId',
+            pipeline: [
+              { $match: { revoked: false, expiresAt: { $gt: now } } },
+              { $limit: 1 },
+              { $project: { _id: 1 } },
+            ],
+            as: 'activeSessions',
+          },
+        },
+        { $match: { 'activeSessions.0': { $exists: true } } },
+      );
+    }
     const predicate = {
+      sync_7: { lastStandardSyncAt: { $gte: new Date(now.getTime() - 7 * 86400000), $lte: now } },
       grant_7: { lastDailyGrantAt: { $gte: new Date(now.getTime() - 7 * 86400000), $lte: now } },
       low_energy: { energy: { $gte: 0, $lte: 20 } },
       upgraded: { noteLimit: { $gt: freeNoteLimit } },
     };
-    if (filter === 'grant_7' || filter === 'low_energy' || filter === 'upgraded' || filter === 'zero_coins') {
+    if (
+      filter === 'expiring_7' ||
+      filter === 'sync_7' ||
+      filter === 'grant_7' ||
+      filter === 'low_energy' ||
+      filter === 'upgraded' ||
+      filter === 'zero_coins'
+    ) {
       const check: Document[] =
-        filter === 'zero_coins'
+        filter === 'expiring_7'
           ? [
+              { $match: { coinLotsVersion: 1 } },
               {
                 $lookup: {
                   from: 'coin_lots',
@@ -143,25 +176,47 @@ export async function listUsers(
                     {
                       $match: {
                         remaining: { $gt: 0 },
-                        $or: [{ expiresAt: { $type: 'null' } }, { expiresAt: { $gt: now } }],
+                        expiresAt: { $gt: now, $lte: new Date(+now + 7 * 86400000) },
                       },
                     },
                     { $limit: 1 },
                     { $project: { _id: 1 } },
                   ],
-                  as: 'positive',
+                  as: 'expiring',
                 },
               },
-              {
-                $match: {
-                  $or: [
-                    { coinLotsVersion: 1, 'positive.0': { $exists: false } },
-                    { coinLotsVersion: { $ne: 1 }, coins: 0 },
-                  ],
-                },
-              },
+              { $match: { 'expiring.0': { $exists: true } } },
             ]
-          : [{ $match: predicate[filter] }];
+          : filter === 'zero_coins'
+            ? [
+                {
+                  $lookup: {
+                    from: 'coin_lots',
+                    localField: '_id',
+                    foreignField: 'userId',
+                    pipeline: [
+                      {
+                        $match: {
+                          remaining: { $gt: 0 },
+                          $or: [{ expiresAt: { $type: 'null' } }, { expiresAt: { $gt: now } }],
+                        },
+                      },
+                      { $limit: 1 },
+                      { $project: { _id: 1 } },
+                    ],
+                    as: 'positive',
+                  },
+                },
+                {
+                  $match: {
+                    $or: [
+                      { coinLotsVersion: 1, 'positive.0': { $exists: false } },
+                      { coinLotsVersion: { $ne: 1 }, coins: 0 },
+                    ],
+                  },
+                },
+              ]
+            : [{ $match: predicate[filter] }];
       if (source === 'atomic_users') pipeline.push(...check);
       else
         pipeline.push(
