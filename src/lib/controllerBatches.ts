@@ -1,5 +1,5 @@
 import { policy } from './controllerPolicy.js';
-import { charge, owner, type Operator } from './operatorPolicy.js';
+import { canStillReview, charge, owner, type Operator } from './operatorPolicy.js';
 import { randomUUID } from 'node:crypto';
 import type { ClientSession, Db } from 'mongodb';
 import { z } from 'zod';
@@ -40,6 +40,16 @@ const preview = z
   }, 'Invalid audience');
 export const batchSchema = z.union([
   preview,
+  z
+    .object({
+      action: z.literal('reverse'),
+      request_id: z.guid(),
+      original: z.guid(),
+      reason: z.string().trim().min(3).max(120),
+    })
+    .strict(),
+  z.object({ action: z.enum(['submit', 'approve', 'reject']), request_id: z.guid() }).strict(),
+  z.object({ action: z.literal('pending') }).strict(),
   z.object({ action: z.enum(['commit', 'status']), request_id: z.guid() }).strict(),
   z.object({ action: z.literal('recent') }).strict(),
 ]);
@@ -47,6 +57,13 @@ export const batchSchema = z.union([
 type Recipient = { user_id: string; email: string; before: number; after: number; skip: string | null };
 type Batch = {
   operator?: string;
+  requiresReview?: boolean;
+  submitted?: Date;
+  decision?: 'approved' | 'rejected';
+  reviewer?: string;
+  reviewed?: Date;
+  reversalOf?: string;
+  directRequest?: string;
   policyVersion?: string;
   _id: string;
   fingerprint: string;
@@ -65,12 +82,72 @@ type Batch = {
   preview_only: boolean;
 };
 const batches = (db: Db) => db.collection<Batch>('controller_coin_batches');
+const reversals = (db: Db) =>
+  db.collection<{ _id: string; correction: string; time: Date }>('controller_reversals');
 const snapshot = { readConcern: { level: 'snapshot' as const }, writeConcern: { w: 'majority' as const } };
+
+// Direct coin-only adjustments share the correction workflow but keep their
+// per-account idempotency key separate from the global receipt identifier.
+export async function recordDirectReceipt(
+  db: Db,
+  session: ClientSession,
+  actor: Operator,
+  receipt: {
+    userId: string;
+    requestId: string;
+    before: number;
+    after: number;
+    now: Date;
+    fingerprint: string;
+  },
+) {
+  const { userId, requestId, before, after, now, fingerprint } = receipt;
+  const user = await collections.users(db).findOne({ _id: userId }, { session, projection: { email: 1 } });
+  if (!user?.email || after === before) return;
+  const id = randomUUID(),
+    amount = Math.abs(after - before);
+  await batches(db).insertOne(
+    {
+      _id: id,
+      request_id: id,
+      fingerprint,
+      operator: actor.id,
+      directRequest: requestId,
+      policyVersion: policy().version,
+      operation: after > before ? 'grant' : 'deduct',
+      scope: 'selected',
+      reason: 'Individual wallet adjustment',
+      amount,
+      total: amount,
+      rows: [{ user_id: userId, email: identity(user.email), before, after, skip: null }],
+      state: 'completed',
+      created: now,
+      completed: now,
+      expires_at: now,
+      preview_only: false,
+    },
+    { session },
+  );
+}
+
+function needsReview(b: Batch) {
+  return (
+    !b.preview_only &&
+    (b.requiresReview || !!b.reversalOf || b.total > 1000 || b.rows.length > 10 || b.scope === 'all')
+  );
+}
 
 function summary(b: Batch) {
   return {
     request_id: b._id,
     operator: b.operator ?? 'owner',
+    requires_review: needsReview(b),
+    submitted_at: b.submitted,
+    decision: b.decision,
+    reviewer: b.reviewer,
+    reviewed_at: b.reviewed,
+    reversal_of: b.reversalOf,
+    direct_request: b.directRequest,
     policy_version: b.policyVersion ?? null,
     operation: b.operation,
     scope: b.scope,
@@ -99,6 +176,10 @@ async function detail(db: Db, b: Batch) {
   const emails = new Map(users.map((u) => [u._id, u.email]));
   return {
     ...summary(b),
+    reversed_by:
+      b.state === 'completed' && !b.reversalOf
+        ? (await reversals(db).findOne({ _id: b._id }))?.correction
+        : undefined,
     rows: b.rows.map((r) => {
       const email = emails.get(r.user_id);
       return { ...r, email: email && identity(email) === r.email ? email : 'Account changed' };
@@ -156,6 +237,7 @@ async function plan(db: Db, body: z.infer<typeof preview>, actor: Operator): Pro
   // Only abandoned previews expire. Final receipts have no TTL field.
   await col.createIndex({ purgeAfter: 1 }, { expireAfterSeconds: 0 });
   await col.createIndex({ created: -1 });
+  await col.createIndex({ state: 1, submitted: 1, expires_at: 1 });
   try {
     return await withTransaction(async (session) => {
       const saved = await col.findOne({ _id: body.request_id }, { session });
@@ -191,6 +273,14 @@ async function plan(db: Db, body: z.infer<typeof preview>, actor: Operator): Pro
         ));
       const batch: Batch = {
         operator: actor.id,
+        requiresReview:
+          body.operation === 'grant' &&
+          (await coversAll(
+            db,
+            session,
+            body.scope,
+            rows.map((r) => r.user_id),
+          )),
         policyVersion: policy().version,
         _id: body.request_id,
         request_id: body.request_id,
@@ -231,7 +321,19 @@ async function settle(db: Db, requestId: string, actor: Operator): Promise<Batch
     if (b.operation === 'deduct' && (b.preview_only || (await coversAll(db, session, b.scope, ids)))) {
       throw httpError('all_deductions_preview_only', 409);
     }
+    if (
+      (needsReview(b) || (b.operation === 'grant' && (await coversAll(db, session, b.scope, ids)))) &&
+      (b.decision !== 'approved' || !b.submitted || !b.reviewer || b.reviewer === actor.id || !canStillReview(b.reviewer))
+    )
+      throw httpError('independent_approval_required', 409);
     if (b.policyVersion && b.policyVersion !== policy().version) throw httpError('stale_preview', 409);
+    const original = b.reversalOf
+      ? await col.findOne({ _id: b.reversalOf, state: 'completed', reversalOf: { $exists: false } }, { session })
+      : null;
+    if (b.reversalOf) {
+      if (!original || (await reversals(db).findOne({ _id: b.reversalOf }, { session })))
+        throw httpError('reversal_unavailable', 409);
+    }
     await charge(db, session, actor, b.total, now);
     if (!b.total) throw httpError('no_eligible_users', 409);
     // Claim the exact snapshot first. A concurrent commit conflicts here and
@@ -259,8 +361,10 @@ async function settle(db: Db, requestId: string, actor: Operator): Promise<Batch
       const opId = coinOperationId(userId, requestId);
       if (await collections.coinOperations(db).findOne({ _id: opId }, { session }))
         throw httpError('request_id_conflict', 409);
-      const allocations = await spendCoinLots(db, wallet, Math.max(0, -delta), session);
-      if (delta > 0) await creditCoinLot(db, wallet, delta, opId, session, now);
+      const allocations = original
+        ? await compensate(db, session, original, row, wallet, now, true)
+        : await spendCoinLots(db, wallet, Math.max(0, -delta), session);
+      if (!original && delta > 0) await creditCoinLot(db, wallet, delta, opId, session, now);
       await wallets.updateOne({ _id: userId }, { $set: { coins: row.after } }, { session });
       await recordCoinOperation(
         db,
@@ -278,23 +382,188 @@ async function settle(db: Db, requestId: string, actor: Operator): Promise<Batch
           _id: randomUUID(),
           userId,
           kind: 'admin_adjust',
+          ...(original
+            ? {
+                reason: 'controller_reversal',
+                reversesCoinOperationId: coinOperationId(userId, original.directRequest ?? original._id),
+              }
+            : {}),
           coinOperationId: opId,
-          lotIds: delta > 0 && wallet.coinLotsVersion === 1 ? [opId] : allocations.map((a) => a.lotId),
+          lotIds:
+            !original && delta > 0 && wallet.coinLotsVersion === 1 ? [opId] : allocations.map((a) => a.lotId),
           coinsDelta: delta,
           energyDelta: 0,
           resultingCoins: row.after,
           resultingEnergy: wallet.energy,
-          note: delta > 0 ? 'Coin grant from Atomic Notes' : 'Coin deduction by Atomic Notes',
+          note: original
+            ? 'Coin adjustment reversed by Atomic Notes'
+            : delta > 0
+              ? 'Coin grant from Atomic Notes'
+              : 'Coin deduction by Atomic Notes',
           createdAt: now,
         },
         wallet,
       );
     }
+    if (b.reversalOf)
+      await reversals(db).insertOne({ _id: b.reversalOf, correction: b._id, time: now }, { session });
     return { ...b, state: 'completed' as const, completed: now };
   }, snapshot);
 }
 
+// A correction must be the next coin operation for every settled recipient.
+// Restore the exact debited lots, including their original expiry. Never debit a substitute lot.
+async function compensate(
+  db: Db,
+  session: ClientSession,
+  original: Batch,
+  row: Recipient,
+  wallet: import('../db/collections.js').AtomicUserDoc,
+  now: Date,
+  apply: boolean,
+) {
+  const userId = row.user_id;
+  const opId = coinOperationId(userId, original.directRequest ?? original._id);
+  const op = await collections.coinOperations(db).findOne({ _id: opId, userId }, { session });
+  const amount = original.amount;
+  if (
+    !op ||
+    op.fingerprint !== original.fingerprint ||
+    op.result.coins !== wallet.coins ||
+    wallet.coins !== row.before ||
+    (op.result.coinMutationRevision ?? 0) + 1 !== wallet.coinMutationRevision ||
+    wallet.coinLotsVersion !== op.result.coinLotsVersion ||
+    Math.abs(row.after - row.before) !== amount ||
+    row.after < 0
+  )
+    throw httpError('reversal_not_safe', 409);
+  if (wallet.coinLotsVersion !== 1) return [];
+  const grant = original.operation === 'grant';
+  const allocations = grant ? [{ lotId: opId, amount }] : op.allocations;
+  if (allocations.reduce((sum, x) => sum + x.amount, 0) !== amount) throw httpError('reversal_not_safe', 409);
+  for (const { lotId, amount: change } of allocations) {
+    const lots = collections.coinLots(db);
+    const lot = await lots.findOne({ _id: lotId, userId }, { session });
+    if (
+      !lot ||
+      change <= 0 ||
+      !['legacy', 'welcome', 'controller'].includes(lot.source) ||
+      (lot.expiresAt && lot.expiresAt <= now) ||
+      (grant
+        ? lot.source !== 'controller' || lot.remaining !== change || lot.amount !== change
+        : lot.remaining + change > lot.amount)
+    )
+      throw httpError('reversal_not_safe', 409);
+    if (apply)
+      await lots.updateOne({ _id: lotId, userId }, { $inc: { remaining: grant ? -change : change } }, { session });
+  }
+  return allocations;
+}
+
+async function reversal(db: Db, actor: Operator, requestId: string, id: string, reason: string) {
+  const col = batches(db);
+  const fingerprint = coinFingerprint('reversal', [id, reason, actor.id]);
+  return withTransaction(async (session) => {
+    const saved = await col.findOne({ _id: requestId }, { session });
+    if (saved) {
+      if (saved.fingerprint !== fingerprint) throw httpError('request_id_conflict', 409);
+      return saved;
+    }
+    const orig = await col.findOne({ _id: id, state: 'completed' }, { session });
+    if (
+      !orig ||
+      orig.reversalOf ||
+      (await reversals(db).findOne({ _id: id }, { session })) ||
+      (actor.role !== 'owner' && orig.operator !== actor.id)
+    )
+      throw httpError('reversal_unavailable', 409);
+    const rows = orig.rows.filter((r) => !r.skip).map((r) => ({ ...r, before: r.after, after: r.before }));
+    if (!rows.length || orig.total !== rows.length * orig.amount) throw httpError('reversal_not_safe', 409);
+    const now = new Date();
+    for (const row of rows) {
+      const user = await collections
+        .users(db)
+        .findOne({ _id: row.user_id }, { session, projection: { email: 1 } });
+      const wallet = await collections.atomicUsers(db).findOne({ _id: row.user_id }, { session });
+      if (!user || identity(user.email) !== row.email || !wallet) throw httpError('reversal_not_safe', 409);
+      await compensate(db, session, orig, row, wallet, now, false);
+    }
+    const operation = orig.operation === 'grant' ? 'deduct' : 'grant';
+    const correction: Batch = {
+      _id: requestId,
+      request_id: requestId,
+      fingerprint,
+      operator: actor.id,
+      policyVersion: policy().version,
+      reversalOf: id,
+      amount: orig.amount,
+      total: orig.total,
+      scope: orig.scope,
+      operation,
+      rows,
+      reason,
+      created: now,
+      state: 'preview',
+      preview_only:
+        operation === 'deduct' &&
+        (await coversAll(
+          db,
+          session,
+          orig.scope,
+          rows.map((r) => r.user_id),
+        )),
+      expires_at: new Date(+now + REVIEW_MS),
+      purgeAfter: new Date(+now + 86400000),
+    };
+    await col.insertOne(correction, { session });
+    return correction;
+  }, snapshot);
+}
+async function decide(db: Db, actor: Operator, id: string, action: 'submit' | 'approve' | 'reject') {
+  const col = batches(db);
+  return withTransaction(async (session) => {
+    const b = await col.findOne({ _id: id }, { session });
+    if (!b || !needsReview(b) || b.state !== 'preview' || !b.total || b.expires_at <= new Date())
+      throw httpError('review_unavailable', 409);
+    const author = (b.operator ?? 'owner') === actor.id;
+    if (action === 'submit' ? !author : author || !b.submitted)
+      throw httpError('independent_approval_required', 409);
+    const patch =
+      action === 'submit'
+        ? { submitted: new Date() }
+        : {
+            decision: action === 'approve' ? ('approved' as const) : ('rejected' as const),
+            reviewer: actor.id,
+            reviewed: new Date(),
+          };
+    if (action === 'submit' && b.submitted) return b;
+    if (b.decision) {
+      if (b.reviewer === actor.id && b.decision === patch.decision) return b;
+      throw httpError('review_closed', 409);
+    }
+    await col.updateOne({ _id: id }, { $set: patch }, { session });
+    return { ...b, ...patch };
+  }, snapshot);
+}
 export async function handleBatch(db: Db, body: z.infer<typeof batchSchema>, actor: Operator = owner) {
+  if (body.action === 'pending') {
+    const rows = await batches(db)
+      .find({
+        operator: { $ne: actor.id },
+        state: 'preview',
+        submitted: { $exists: true },
+        decision: { $exists: false },
+        expires_at: { $gt: new Date() },
+      })
+      .sort({ created: 1 })
+      .limit(20)
+      .toArray();
+    return { rows: rows.map(summary) };
+  }
+  if (body.action === 'reverse')
+    return detail(db, await reversal(db, actor, body.request_id, body.original, body.reason));
+  if (body.action === 'submit' || body.action === 'approve' || body.action === 'reject')
+    return detail(db, await decide(db, actor, body.request_id, body.action));
   if (body.action === 'recent') {
     const recent = await batches(db)
       .find(actor.role === 'owner' ? {} : { operator: actor.id })
@@ -306,6 +575,15 @@ export async function handleBatch(db: Db, body: z.infer<typeof batchSchema>, act
   if (body.action === 'preview') return detail(db, await plan(db, body, actor));
   if (body.action === 'commit') return detail(db, await settle(db, body.request_id, actor));
   const stored = await batches(db).findOne({ _id: body.request_id });
-  if (!stored || (actor.role !== 'owner' && stored.operator !== actor.id)) throw httpError('batch_not_found', 409);
+  if (
+    !stored ||
+    (actor.role !== 'owner' &&
+      stored.operator !== actor.id &&
+      !(
+        stored.submitted &&
+        (stored.reviewer === actor.id || (!stored.decision && stored.expires_at > new Date()))
+      ))
+  )
+    throw httpError('batch_not_found', 409);
   return detail(db, stored);
 }

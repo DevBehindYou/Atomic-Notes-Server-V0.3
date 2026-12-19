@@ -132,6 +132,7 @@ export const energyLedgerSchema = z.object({
   note: z.string().nullable(),
   reason: z.string().optional(),
   coinOperationId: z.string().optional(),
+  reversesCoinOperationId: z.string().optional(),
   lotIds: z.array(z.string()).optional(),
   createdAt: z.date(),
 });

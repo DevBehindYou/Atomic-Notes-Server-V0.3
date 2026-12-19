@@ -50,6 +50,18 @@ export function operator(c: Context): Operator {
   if (!actor) throw httpError('unauthorized', 401);
   return actor;
 }
+// Re-check permission when settling. A decision made before a reviewer was
+// removed or demoted must not keep authorizing transfers.
+export function canStillReview(id: string): boolean {
+  if (id === 'owner') return Boolean(process.env.ADMIN_API_KEY);
+  try {
+    const row = staff.parse(JSON.parse(process.env.CONTROLLER_ACCESS_KEYS || '[]')).find(v => v.id === id);
+    const current = identify(row?.key);
+    return current?.role === 'finance' && current.id === id;
+  } catch {
+    return false;
+  }
+}
 export function capabilities(actor: Operator) {
   const owner = actor.role === 'owner';
   return {
@@ -81,6 +93,7 @@ export function permitted(actor: Operator, method: string, path: string) {
     case 'GET /coins':
     case 'GET /user':
       return cap.history;
+    case 'POST /drafts':
     case 'POST /campaigns':
     case 'GET /notifications':
     case 'PATCH /notifications':
