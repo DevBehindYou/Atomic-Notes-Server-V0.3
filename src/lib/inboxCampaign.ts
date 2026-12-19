@@ -6,8 +6,12 @@ import { withTransaction } from '../db/mongo.js';
 import { directoryFilter, listUsers } from './adminDirectory.js';
 import { httpError } from './httpError.js';
 
-const link = z.enum(['https://atomic-notes.devbehindyou.com/', 'https://atomic-notes.devbehindyou.com/updates']);
+const link = z.enum([
+  'https://atomic-notes.devbehindyou.com/',
+  'https://atomic-notes.devbehindyou.com/updates',
+]);
 const audience = z.discriminatedUnion('scope', [
+  z.object({ scope: z.literal('test'), email: z.string().trim().max(254).email() }).strict(),
   z.object({ scope: z.literal('selected'), ids: z.array(z.guid()).min(1).max(50) }).strict(),
   z
     .object({
@@ -121,6 +125,18 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
   const d = input.draft,
     a = d.audience;
   if (a.scope === 'filtered' && !a.q && a.filter === 'all') throw httpError('choose_audience', 409);
+  // Tests share the publication guard, idempotency receipt and throttle. A test
+  // proof cannot authorize a normal audience or a different recipient.
+  if (
+    a.scope === 'test' &&
+    (d.starts_at ||
+      !d.dismissible ||
+      d.hours !== 24 ||
+      d.priority !== 'normal' ||
+      d.type !== 'general' ||
+      d.subject.length > 93)
+  )
+    throw httpError('invalid_test', 409);
   const receipts = db.collection<Receipt>('controller_campaign_receipts');
   const issued = input.action === 'preview' ? Date.now() : input.issued;
   const digest = createHash('sha256')
@@ -149,9 +165,18 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
         const page = await listUsers(
           db,
           session,
-          { limit: 100, ...(a.scope === 'filtered' ? { filter: a.filter, q: a.q } : {}) },
+          {
+            limit: 100,
+            ...(a.scope === 'test' && { q: a.email }),
+            ...(a.scope === 'filtered' ? { filter: a.filter, q: a.q } : {}),
+          },
           ids,
         );
+        if (a.scope === 'test') {
+          const exact = page.rows.filter((row) => row.email.trim().toLowerCase() === a.email.toLowerCase());
+          if (page.next_cursor || exact.length !== 1) throw httpError('unknown_recipient', 409);
+          page.rows = exact;
+        }
         if (page.next_cursor || page.rows.length > 50) throw httpError('limit_exceeded', 409);
         if (!page.rows.length || (ids && page.rows.length !== ids.length))
           throw httpError('unknown_recipient', 409);
@@ -185,7 +210,7 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
         await collections.notifications(db).insertOne(
           {
             _id: d.id,
-            subject: d.subject,
+            subject: a.scope === 'test' ? '[Test] ' + d.subject : d.subject,
             description: d.description,
             type: d.type,
             priority: d.priority,

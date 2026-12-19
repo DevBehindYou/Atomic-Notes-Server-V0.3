@@ -45,6 +45,7 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
           date: string;
           joined: number;
           credited: number;
+          restored: number;
           debited: number;
           converted: number;
           upgrades: number;
@@ -59,6 +60,10 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         proof: string;
         recipients: unknown[];
         sessions: number;
+        expiring_7: number;
+        previous: { credited: number; reclaimed: number }[];
+        through: string;
+        previous_through: string;
         request_id: string;
         total: number;
         state: string;
@@ -157,6 +162,7 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
       });
       const info = await call('insights', { user_id: a });
       assert.equal(info.sessions, 1);
+      assert.deepEqual((await call('users', { filter: 'active_session' })).rows.map(r => r.user_id), [a]);
       assert.doesNotMatch(JSON.stringify(info), /never_return|private|example.test/);
       await call('insights', { days: 365 }, 400);
       await call('insights', { user_id: randomUUID() }, 409);
@@ -662,6 +668,143 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
           delete process.env.CONTROLLER_PAUSE_FINANCE;
           delete process.env.CONTROLLER_PAUSE_PUBLISHING;
         }
+      },
+    );
+    await t.test(
+      'test delivery binds one explicit address, isolates the proof and deduplicates retries',
+      async () => {
+        const draft = {
+          id: randomUUID(),
+          audience: { scope: 'test', email: users[0].email.toUpperCase() },
+          type: 'general',
+          priority: 'normal',
+          subject: 'Check',
+          description: 'Synthetic',
+          hours: 24,
+          dismissible: true,
+        };
+        const preview = (change: object, status: number) =>
+          call('campaigns', { action: 'preview', draft: { ...draft, ...change } }, status);
+        await preview({ audience: { ...draft.audience, ids: [b] } }, 400);
+        await preview({ audience: { scope: 'test', email: 'missing@example.test' } }, 409);
+        for (const change of [
+          { hours: 72 },
+          { type: 'update_required' },
+          { dismissible: false },
+          { subject: 'X'.repeat(94) },
+          { priority: 'critical' },
+          { starts_at: new Date().toISOString() },
+        ])
+          await preview(change, 409);
+        const { proof, issued, recipients } = await preview({}, 200);
+        assert.equal(recipients.length, 1);
+        const send = { action: 'publish', draft, proof, issued };
+        for (const audience of [
+          { scope: 'test', email: users[1].email },
+          { scope: 'selected', ids: [a] },
+        ])
+          await call('campaigns', { ...send, draft: { ...draft, audience } }, 409);
+        process.env.CONTROLLER_PAUSE_PUBLISHING = 'true';
+        try {
+          await call('campaigns', send, 403);
+        } finally {
+          delete process.env.CONTROLLER_PAUSE_PUBLISHING;
+        }
+        await Promise.all([call('campaigns', send), call('campaigns', send)]);
+        const notice = await collections.notifications(db).findOne({ _id: draft.id });
+        assert.equal(notice?.subject, '[Test] Check');
+        assert.equal(notice?.targetAudience, 'campaign');
+        assert.equal(+notice!.expiresAt! - +notice!.createdAt, 86400000);
+        const rows = await collections
+          .notificationRecipients(db)
+          .find({ notificationId: draft.id })
+          .toArray();
+        assert.deepEqual(
+          rows.map((r) => r.userId),
+          [a],
+        );
+      },
+    );
+    await t.test('exact wallet filters omit expired, empty and revoked records', async () => {
+      const id = users[20]._id;
+      const now = new Date();
+      await db
+        .collection('atomic_users')
+        .insertOne({ _id: id, username: 'Cohort', coinLotsVersion: 1, lastStandardSyncAt: now } as never);
+      await collections
+        .sessions(db)
+        .insertOne({
+          _id: randomUUID(),
+          userId: id,
+          createdAt: now,
+          expiresAt: new Date(+now + 60000),
+          revoked: true,
+        });
+      for (const [remaining, ms] of [
+        [4, 60000],
+        [6, 8 * 86400000],
+        [12, -10000],
+        [0, 70000],
+      ]) {
+        await collections
+          .coinLots(db)
+          .insertOne({
+            _id: randomUUID(),
+            userId: id,
+            remaining,
+            amount: 15,
+            source: 'controller',
+            creditedAt: now,
+            expiresAt: new Date(+now + ms),
+            operationId: randomUUID(),
+          });
+      }
+      for (const filter of ['expiring_7', 'sync_7']) {
+        for (const q of ['Cohort', users[20].email, id])
+          assert.deepEqual(
+            (await call('users', { filter, q })).rows.map((r) => r.user_id),
+            [id],
+          );
+      }
+      assert.equal((await call('users', { filter: 'active_session', q: 'Cohort' })).rows.length, 0);
+      assert.equal((await call('insights', { user_id: id })).expiring_7, 4);
+    });
+    await t.test(
+      'hourly and custom UTC comparisons partition boundaries and preserve correction direction',
+      async () => {
+        const metric = (date: string, coinsDelta: number) => ({
+          _id: randomUUID(),
+          userId: a,
+          kind: 'admin_adjust' as const,
+          reason: 'controller_reversal',
+          createdAt: new Date(date),
+          coinsDelta,
+          energyDelta: 0,
+          resultingCoins: 5,
+          resultingEnergy: 0,
+          note: 'private',
+        });
+        await collections
+          .energyLedger(db)
+          .insertMany([
+            metric('2020-02-28T23:59:59.999Z', -9),
+            metric('2020-02-29T00:00:00Z', 3),
+            metric('2020-03-01T00:00:00Z', 11),
+          ]);
+        const report = await call('insights', { from: '2020-02-29', through: '2020-02-29' });
+        assert.equal(report.rows[0].credited, 3);
+        assert.equal(report.rows[0].restored, 3);
+        assert.equal(report.previous[0].reclaimed, 9);
+        assert.equal(report.through, '2020-02-29T23:59:59.999Z');
+        const hourly = await call('insights', { hours: 24 });
+        assert.equal(hourly.rows.length, 24);
+        assert.equal(hourly.previous.length, 24);
+        assert.equal(Date.parse(hourly.through) - Date.parse(hourly.previous_through), 86400000);
+        assert.doesNotMatch(JSON.stringify(hourly), /private|example.test|userId/);
+        for (const through of ['2019-01-01', '2020-04-01', '2999-01-01'])
+          await call('insights', { from: '2020-01-01', through }, 409);
+        await call('insights', { hours: 12 }, 400);
+        await call('insights', { from: '2021-02-29', through: '2021-03-02' }, 400);
       },
     );
   } finally {
