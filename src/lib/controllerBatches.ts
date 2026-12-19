@@ -16,6 +16,16 @@ import {
 } from './coinLots.js';
 import { appendLedger } from './ledger.js';
 import { httpError } from './httpError.js';
+import {
+  appendCoinAudit,
+  auditList,
+  auditLookup,
+  listCoinAudit,
+  readCoinAudit,
+  recordCoinRefusal,
+  settlementRefusals,
+  type Refusal,
+} from './controllerCoinAudit.js';
 
 // Each reviewed batch must fit one transaction. Never truncate an audience.
 const MAX_USERS = 50;
@@ -40,6 +50,8 @@ const preview = z
   }, 'Invalid audience');
 export const batchSchema = z.union([
   preview,
+  auditList,
+  auditLookup,
   z
     .object({
       action: z.literal('reverse'),
@@ -56,6 +68,7 @@ export const batchSchema = z.union([
 
 type Recipient = { user_id: string; email: string; before: number; after: number; skip: string | null };
 type Batch = {
+  settlementRefused?: Refusal;
   operator?: string;
   requiresReview?: boolean;
   submitted?: Date;
@@ -106,28 +119,27 @@ export async function recordDirectReceipt(
   if (!user?.email || after === before) return;
   const id = randomUUID(),
     amount = Math.abs(after - before);
-  await batches(db).insertOne(
-    {
-      _id: id,
-      request_id: id,
-      fingerprint,
-      operator: actor.id,
-      directRequest: requestId,
-      policyVersion: policy().version,
-      operation: after > before ? 'grant' : 'deduct',
-      scope: 'selected',
-      reason: 'Individual wallet adjustment',
-      amount,
-      total: amount,
-      rows: [{ user_id: userId, email: identity(user.email), before, after, skip: null }],
-      state: 'completed',
-      created: now,
-      completed: now,
-      expires_at: now,
-      preview_only: false,
-    },
-    { session },
-  );
+  const batch: Batch = {
+    _id: id,
+    request_id: id,
+    fingerprint,
+    operator: actor.id,
+    directRequest: requestId,
+    policyVersion: policy().version,
+    operation: after > before ? 'grant' : 'deduct',
+    scope: 'selected',
+    reason: 'Individual wallet adjustment',
+    amount,
+    total: amount,
+    rows: [{ user_id: userId, email: identity(user.email), before, after, skip: null }],
+    state: 'completed',
+    created: now,
+    completed: now,
+    expires_at: now,
+    preview_only: false,
+  };
+  await batches(db).insertOne(batch, { session });
+  await appendCoinAudit(db, session, batch, 'direct_adjustment', actor, now, 'none');
 }
 
 function needsReview(b: Batch) {
@@ -298,6 +310,7 @@ async function plan(db: Db, body: z.infer<typeof preview>, actor: Operator): Pro
         purgeAfter: new Date(Date.now() + 86400000),
       };
       await col.insertOne(batch, { session });
+      await appendCoinAudit(db, session, batch, 'previewed', actor, batch.created, 'none');
       return batch;
     }, snapshot);
   } catch (err) {
@@ -323,12 +336,19 @@ async function settle(db: Db, requestId: string, actor: Operator): Promise<Batch
     }
     if (
       (needsReview(b) || (b.operation === 'grant' && (await coversAll(db, session, b.scope, ids)))) &&
-      (b.decision !== 'approved' || !b.submitted || !b.reviewer || b.reviewer === actor.id || !canStillReview(b.reviewer))
+      (b.decision !== 'approved' ||
+        !b.submitted ||
+        !b.reviewer ||
+        b.reviewer === actor.id ||
+        !canStillReview(b.reviewer))
     )
       throw httpError('independent_approval_required', 409);
     if (b.policyVersion && b.policyVersion !== policy().version) throw httpError('stale_preview', 409);
     const original = b.reversalOf
-      ? await col.findOne({ _id: b.reversalOf, state: 'completed', reversalOf: { $exists: false } }, { session })
+      ? await col.findOne(
+          { _id: b.reversalOf, state: 'completed', reversalOf: { $exists: false } },
+          { session },
+        )
       : null;
     if (b.reversalOf) {
       if (!original || (await reversals(db).findOne({ _id: b.reversalOf }, { session })))
@@ -407,7 +427,17 @@ async function settle(db: Db, requestId: string, actor: Operator): Promise<Batch
     }
     if (b.reversalOf)
       await reversals(db).insertOne({ _id: b.reversalOf, correction: b._id, time: now }, { session });
-    return { ...b, state: 'completed' as const, completed: now };
+    const settled: Batch = { ...b, state: 'completed', completed: now };
+    await appendCoinAudit(
+      db,
+      session,
+      settled,
+      'settled',
+      actor,
+      now,
+      b.decision === 'approved' ? 'approved' : 'preview',
+    );
+    return settled;
   }, snapshot);
 }
 
@@ -455,7 +485,11 @@ async function compensate(
     )
       throw httpError('reversal_not_safe', 409);
     if (apply)
-      await lots.updateOne({ _id: lotId, userId }, { $inc: { remaining: grant ? -change : change } }, { session });
+      await lots.updateOne(
+        { _id: lotId, userId },
+        { $inc: { remaining: grant ? -change : change } },
+        { session },
+      );
   }
   return allocations;
 }
@@ -516,6 +550,7 @@ async function reversal(db: Db, actor: Operator, requestId: string, id: string, 
       purgeAfter: new Date(+now + 86400000),
     };
     await col.insertOne(correction, { session });
+    await appendCoinAudit(db, session, correction, 'previewed', actor, now, 'none');
     return correction;
   }, snapshot);
 }
@@ -542,10 +577,24 @@ async function decide(db: Db, actor: Operator, id: string, action: 'submit' | 'a
       throw httpError('review_closed', 409);
     }
     await col.updateOne({ _id: id }, { $set: patch }, { session });
-    return { ...b, ...patch };
+    const updated = { ...b, ...patch };
+    const step = action === 'submit' ? 'submitted' : action === 'approve' ? 'approved' : 'rejected';
+    await appendCoinAudit(
+      db,
+      session,
+      updated,
+      step,
+      actor,
+      updated.reviewed ?? updated.submitted!,
+      action === 'submit' ? 'preview' : 'awaiting_review',
+    );
+    return updated;
   }, snapshot);
 }
 export async function handleBatch(db: Db, body: z.infer<typeof batchSchema>, actor: Operator = owner) {
+  if (body.action === 'audit') return listCoinAudit(db, actor, body);
+  if (body.action === 'audit_receipt')
+    return withTransaction((session) => readCoinAudit(db, session, actor, body.request_id), snapshot);
   if (body.action === 'pending') {
     const rows = await batches(db)
       .find({
@@ -573,7 +622,31 @@ export async function handleBatch(db: Db, body: z.infer<typeof batchSchema>, act
     return { rows: recent.map(summary) };
   }
   if (body.action === 'preview') return detail(db, await plan(db, body, actor));
-  if (body.action === 'commit') return detail(db, await settle(db, body.request_id, actor));
+  if (body.action === 'commit') {
+    let settled: Batch;
+    try {
+      settled = await settle(db, body.request_id, actor);
+    } catch (error) {
+      const known =
+        error instanceof Error && (error as { expose?: boolean }).expose
+          ? settlementRefusals.find((code) => code === error.message)
+          : undefined;
+      if (known) {
+        try {
+          // A visible domain refusal follows a rolled-back transaction.
+          // Unknown transport outcomes must use receipt recovery instead.
+          await withTransaction(
+            (session) => recordCoinRefusal(db, session, body.request_id, actor, known, new Date()),
+            snapshot,
+          );
+        } catch {
+          console.warn('controller_coin_refusal_audit_unavailable');
+        }
+      }
+      throw error;
+    }
+    return detail(db, settled);
+  }
   const stored = await batches(db).findOne({ _id: body.request_id });
   if (
     !stored ||

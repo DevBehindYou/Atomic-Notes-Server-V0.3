@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Db } from 'mongodb';
 import { ensureBrowserIndex } from './browserStore.js';
 import { ensureControllerIndexes } from './controllerIndexes.js';
+import { ensureCoinAuditIndexes } from '../lib/controllerCoinAudit.js';
 import { refundCreditMetadataSchema } from '../lib/refundCredit.js';
 
 // Every schema below is annotated with the real Supabase/Postgres column names
@@ -364,4 +365,5 @@ export async function ensureIndexes(db: Db) {
   await collections.notificationRecipients(db).createIndex({ notificationId: 1 });
   await collections.controllerLoginAttempts(db).createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
   await ensureControllerIndexes(db);
+  await ensureCoinAuditIndexes(db);
 }
