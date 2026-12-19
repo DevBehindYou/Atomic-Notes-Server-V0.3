@@ -884,6 +884,108 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
       assert.ok(recent.current && recent.current.discrepant>=1);
       await call('insights',{reconcile:{days:365}},400);
     });
+    await t.test('coin audit records durable events, redacts receipts and separates known refusals from settlement', async () => {
+      const authorKey = randomUUID();
+      const staffKey = randomUUID();
+      const make = (i: number) => ({ _id: randomUUID(), email: 'audit-' + i + '@example.test',
+        displayName: null, createdAt: new Date(), updatedAt: new Date() });
+      const people = [make(0), make(1), make(2)];
+      const [funded, low, missing] = people.map(row => row._id);
+      await collections.users(db).insertMany(people);
+      await wallets.insertMany(people.slice(0, 2).map((row, i) => ({
+        _id: row._id, username: '', noteLimit: 30, coins: i ? 1 : 50, energy: 20, energyCap: 120,
+        createdAt: new Date(), lastDailyGrantAt: null, lastStandardSyncAt: null,
+      })));
+      const post = async (input: object, status = 200, key: string = authorKey) => {
+        const r = await app.request('/admin/bulk', {
+          method: 'POST', headers: { 'x-admin-api-key': key, 'content-type': 'application/json' },
+          body: JSON.stringify(input),
+        });
+        assert.equal(r.status, status);
+        return (await r.json()) as {
+          receipt: { planned: number; applied: number; skipped: number; net_coins: number;
+            skip_reasons: Record<string,number> };
+          events: { step: string; actor: string; code?: string }[];
+          rows: { request_id: string }[];
+          error?: string;
+          source?: string;
+          state?: string;
+        };
+      };
+      const send = (id: string, action: string) => ({ action, request_id: id });
+      const preview = (id: string, ids: string[], amount = 5) => ({
+        action: 'preview', request_id: id, operation: 'deduct', scope: 'selected',
+        user_ids: ids, amount, reason: 'private context audit@example.test',
+      });
+      const events = db.collection<{ _id: string }>('controller_coin_audit');
+      const receipts = db.collection<{ _id: string; expires_at?: Date }>('controller_coin_batches');
+      process.env.CONTROLLER_ACCESS_KEYS = JSON.stringify([
+        { id:'audit_author', role:'finance', key:authorKey, dailyCoins:100 },
+        { id:'audit_peer', role:'finance', key:staffKey, dailyCoins:100 },
+      ]);
+      try {
+        const id = randomUUID();
+        await Promise.all([post(preview(id, [funded,low,missing])), post(preview(id, [funded,low,missing]))]);
+        await Promise.all([post(send(id,'commit')), post(send(id,'commit'))]);
+        const audit = await post(send(id,'audit_receipt'));
+        assert.equal(audit.receipt.planned,3);
+        assert.equal(audit.receipt.applied,1);
+        assert.equal(audit.receipt.skipped,2);
+        assert.equal(audit.receipt.net_coins,-5);
+        assert.deepEqual(audit.receipt.skip_reasons,{no_wallet:1,insufficient_coins:1,other:0});
+        assert.deepEqual(audit.events.map((event:{step:string})=>event.step),['previewed','settled']);
+        assert.doesNotMatch(JSON.stringify(audit),/private context|example\.test|user_id/);
+        await post(send(id,'audit_receipt'),409,staffKey);
+        await post(send(id,'audit_receipt'),200,process.env.ADMIN_API_KEY);
+        assert.equal((await post({action:'audit',mode:'history'},200,staffKey)).rows.length,0);
+        assert.equal(await balance(funded),45);
+
+        const reviewed = randomUUID();
+        await post({ ...preview(reviewed, [funded, ...users.slice(0,10).map(user=>user._id)]),
+          operation:'grant' });
+        await post(send(reviewed,'submit'));
+        await post(send(reviewed,'approve'),409);
+        await Promise.all([
+          post(send(reviewed,'approve'),200,staffKey),
+          post(send(reviewed,'approve'),200,staffKey),
+        ]);
+        const decisions=await post(send(reviewed,'audit_receipt'));
+        assert.deepEqual(decisions.events.map((event:{step:string})=>event.step),['previewed','submitted','approved']);
+        assert.equal(decisions.events[2].actor,'audit_peer');
+        assert.equal(decisions.receipt.applied,0);
+        assert.equal(await balance(funded),45);
+
+        const stale = randomUUID();
+        await post(preview(stale,[funded]));
+        await wallets.updateOne({_id:funded},{$set:{coins:41}});
+        for(let i=0;i<2;i++) assert.equal((await post(send(stale,'commit'),409)).error,'stale_preview');
+        const refused=await post(send(stale,'audit_receipt'));
+        assert.deepEqual(refused.events.map((event:{step:string})=>event.step),['previewed','settlement_refused']);
+        assert.equal(refused.events[1].code,'stale_preview');
+        assert.equal(refused.receipt.applied,0);
+        assert.equal(await balance(funded),41);
+        const exceptions=await post({action:'audit',mode:'exceptions'});
+        assert.ok(exceptions.rows.some((row:{request_id:string})=>row.request_id===stale));
+
+        const absent = randomUUID();
+        await post(preview(absent,[funded]));
+        await receipts.deleteOne({_id:absent});
+        assert.equal((await post(send(absent,'audit_receipt'))).source,'retained_events');
+        await post(send(absent,'audit_receipt'),409,staffKey);
+
+        const collision=randomUUID();
+        await post(preview(collision,[funded]));
+        await events.insertOne({_id:collision+':settled'});
+        const failed=await app.request('/admin/bulk',{method:'POST',
+          headers:{'x-admin-api-key':authorKey,'content-type':'application/json'},
+          body:JSON.stringify(send(collision,'commit'))});
+        assert.ok(failed.status>=400);
+        assert.equal(await balance(funded),41);
+        assert.equal((await post(send(collision,'status'))).state,'preview');
+      } finally {
+        delete process.env.CONTROLLER_ACCESS_KEYS;
+      }
+    });
   } finally {
     if (owned) await db.dropDatabase();
     await closeDb();
