@@ -12,7 +12,7 @@ export function policySnapshot(config: {
 
 export function policy() {
   return policySnapshot({
-    energy: ENERGY,
+    energy: { ...ENERGY },
     tiers: NOTE_LIMIT_TIERS,
     expiryActivation: coinPolicyActivation()?.toISOString() ?? null,
   });
