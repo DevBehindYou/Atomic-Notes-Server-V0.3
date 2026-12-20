@@ -23,6 +23,10 @@ import { checkLogin, controllerSessionEpoch, recordLoginFailure, recordLoginSucc
 
 import { campaign, campaignSchema } from '../lib/inboxCampaign.js';
 import { insights, insightSchema } from '../lib/controllerInsights.js';
+import {
+  appendOperatorEvent, listOperatorEvents, noticeFacts, noticeScope, observedPolicy,
+  operatorAuditSchema, recordOperatorPolicy,
+} from '../lib/controllerOperatorAudit.js';
 
 const admin = new Hono();
 admin.use('*', requireAdmin);
@@ -64,6 +68,22 @@ admin.post('/bulk', async c => {
   const actor=operator(c);
   if(['commit','approve','submit'].includes(command.action)&&capabilities(actor).financePaused)return c.json({error:'finance_paused'},403);
   return c.json(await handleBatch(await getDb(), command,actor));
+});
+
+admin.post('/operator-audit', async (c) => {
+  const input = operatorAuditSchema.parse(await c.req.json());
+  const actor = operator(c);
+  if (input.action !== 'list' && actor.role !== 'owner') return c.json({ error: 'operation_denied' }, 403);
+  const db = await getDb();
+  if (input.action === 'list') return c.json(await listOperatorEvents(db, input, actor));
+  if (input.action === 'policy_state') return c.json(await observedPolicy(db));
+  try {
+    return c.json(await withTransaction(session => recordOperatorPolicy(db, session, input, actor),
+      { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } }));
+  } catch (error) {
+    if ((error as { code?: number }).code === 11000) throw httpError('audit_policy_changed', 409);
+    throw error;
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -194,6 +214,7 @@ admin.post('/energy', async (c) => {
     if (actor.role !== 'owner' && !(await collections.users(db).findOne({ _id: userId }, { session, projection: { _id: 1 } })))
       throw httpError('unknown_recipient', 409);
     let wallet = await col.findOne({ _id: userId }, { session });
+    const walletExisted = Boolean(wallet);
     if (!wallet) {
       wallet = { _id: userId, username: '', noteLimit: NOTE_LIMIT.free, coins: 0, energy: 0, energyCap: 120,
         lastDailyGrantAt: null, lastStandardSyncAt: null, createdAt: now };
@@ -249,6 +270,15 @@ admin.post('/energy', async (c) => {
         note: body.note?.trim() || 'Balance adjusted by Atomic Notes',
         createdAt: new Date(),
       }, wallet);
+
+    await appendOperatorEvent(db, session, actor.id, {
+      kind: 'wallet', action: 'wallet_adjusted', scope: 'account',
+      facts: {
+        requested_coins: body.coins_delta, applied_coins: newCoins - curCoins,
+        requested_energy: body.energy_delta, applied_energy: newEnergy - curEnergy,
+        wallet_existed: walletExisted,
+      },
+    }, body.request_id, now);
 
     return { newCoins, newEnergy };
   });
@@ -362,6 +392,7 @@ const createNotificationSchema = z.object({
 
 admin.post('/notifications', async (c) => {
   const body = createNotificationSchema.parse(await c.req.json());
+  const actor = operator(c);
   const db = await getDb();
 
   let targetUserId = body.target_user_id ?? null;
@@ -415,6 +446,10 @@ admin.post('/notifications', async (c) => {
         { session, ordered: true },
       );
     }
+    await appendOperatorEvent(db, session, actor.id, {
+      kind: 'notification', action: 'notice_created', scope: noticeScope(doc.targetAudience, Boolean(targetUserId)),
+      facts: noticeFacts(doc._id, null, doc.status, audienceSize),
+    }, doc._id, doc.createdAt);
   });
   return c.json({ row: toWire(doc), audience_size: audienceSize });
 });
@@ -468,12 +503,23 @@ admin.patch('/notifications', async (c) => {
   const scoped=actor.role==='campaign';
   if(scoped&&(Object.keys(fields).length!==1||!['resolved','expired'].includes(fields.status??'')))return c.json({error:'operation_denied'},403);
   if(capabilities(actor).publishingPaused && (Object.keys(fields).length!==1 || !['resolved','expired'].includes(fields.status??'')))return c.json({error:'publishing_paused'},403);
-  const result = await collections.notifications(db).findOneAndUpdate(
-    { _id: body.id, ...(scoped?{targetAudience:'campaign'}:{}), ...(Object.keys(fields).some(k => k !== 'status') || fields.status === 'active'
-      ? { targetAudience: { $ne: 'campaign' } } : {}) },
-    { $set: fields },
-    { returnDocument: 'after' },
-  );
+  const requestId = randomUUID();
+  const result = await withTransaction(async (session) => {
+    const notices = collections.notifications(db);
+    const before = await notices.findOneAndUpdate(
+      { _id: body.id, ...(scoped?{targetAudience:'campaign'}:{}), ...(Object.keys(fields).some(k => k !== 'status') || fields.status === 'active'
+        ? { targetAudience: { $ne: 'campaign' } } : {}) },
+      { $set: fields }, { returnDocument: 'before', session },
+    );
+    if (!before) return null;
+    const after = { ...before, ...fields };
+    await appendOperatorEvent(db, session, actor.id, {
+      kind: 'notification', action: fields.status === 'resolved' || fields.status === 'expired' ? 'notice_withdrawn' : 'notice_updated',
+      scope: noticeScope(after.targetAudience, Boolean(after.targetUserId)),
+      facts: noticeFacts(body.id, before.status, after.status, null),
+    }, requestId);
+    return after;
+  });
   if (!result) return c.json({ error: 'not_found' }, 404);
   return c.json({ row: toWire(result) });
 });
@@ -482,12 +528,20 @@ admin.delete('/notifications', async (c) => {
   const id = c.req.query('id');
   if (!id) return c.json({ error: 'id is required' }, 400);
   const db = await getDb();
-  await collections.notifications(db).deleteOne({ _id: id });
-  // Its per-user state and recipient list mean nothing without it.
-  await Promise.all([
-    collections.notificationStates(db).deleteMany({ notificationId: id }),
-    collections.notificationRecipients(db).deleteMany({ notificationId: id }),
-  ]);
+  const actor = operator(c);
+  const requestId = randomUUID();
+  await withTransaction(async (session) => {
+    const previous = await collections.notifications(db).findOneAndDelete({ _id: id }, { session });
+    // Its per-user state and recipient list mean nothing without it.
+    await collections.notificationStates(db).deleteMany({ notificationId: id }, { session });
+    await collections.notificationRecipients(db).deleteMany({ notificationId: id }, { session });
+    if (previous) {
+      await appendOperatorEvent(db, session, actor.id, {
+        kind: 'notification', action: 'notice_deleted', scope: noticeScope(previous.targetAudience, Boolean(previous.targetUserId)),
+        facts: noticeFacts(id, previous.status, null, null),
+      }, requestId);
+    }
+  });
   return c.json({ ok: true });
 });
 
@@ -519,7 +573,20 @@ admin.post('/controller/session-epoch', async (c) => {
   const { revoked_before: revokedBefore } = epochSchema.parse(await c.req.json());
   // A time far in the future would end every session to come as well; the Controller only ever sends "now".
   if (revokedBefore > Date.now() + 5 * 60 * 1000) return c.json({ error: 'revoked_before_in_future' }, 400);
-  return c.json({ revoked_before: await revokeControllerSessions(await getDb(), revokedBefore) });
+  const db = await getDb();
+  const actor = operator(c);
+  const requestId = randomUUID();
+  const effective = await withTransaction(async (session) => {
+    const previous = await controllerSessionEpoch(db, session);
+    if (previous !== null && previous >= revokedBefore) return previous;
+    const next = await revokeControllerSessions(db, revokedBefore, session);
+    await appendOperatorEvent(db, session, actor.id, {
+      kind: 'session', action: 'controller_sessions_revoked', scope: 'controller',
+      facts: { prior_epoch: previous, new_epoch: next },
+    }, requestId);
+    return next;
+  });
+  return c.json({ revoked_before: effective });
 });
 
 export default admin;

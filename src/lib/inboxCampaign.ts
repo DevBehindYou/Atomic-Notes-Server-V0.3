@@ -5,6 +5,7 @@ import { collections } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
 import { directoryFilter, listUsers } from './adminDirectory.js';
 import { httpError } from './httpError.js';
+import { appendOperatorEvent, noticeFacts, noticeScope } from './controllerOperatorAudit.js';
 
 const link = z.enum([
   'https://atomic-notes.devbehindyou.com/',
@@ -237,6 +238,11 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
           })),
           { session },
         );
+        await appendOperatorEvent(db, session, actor, {
+          kind: 'notification', action: a.scope === 'test' ? 'inbox_test_published' : 'campaign_published',
+          scope: noticeScope(a.scope),
+          facts: noticeFacts(d.id, null, start ? 'scheduled' : 'active', recipients.length),
+        }, d.id, now);
         return saved(record);
       },
       { readConcern: { level: 'snapshot' } },

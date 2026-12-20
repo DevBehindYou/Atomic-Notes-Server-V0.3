@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { Db } from 'mongodb';
+import type { ClientSession, Db } from 'mongodb';
 import { collections } from '../db/collections.js';
 
 /**
@@ -68,16 +68,16 @@ export async function recordLoginSuccess(db: Db, client: string): Promise<void> 
 }
 
 /** Controller sessions issued before this time (ms, the Controller's clock) are no longer valid. */
-export async function controllerSessionEpoch(db: Db): Promise<number | null> {
-  return (await collections.adminSettings(db).findOne({ _id: SESSION_EPOCH }))?.value ?? null;
+export async function controllerSessionEpoch(db: Db, session?: ClientSession): Promise<number | null> {
+  return (await collections.adminSettings(db).findOne({ _id: SESSION_EPOCH }, { session }))?.value ?? null;
 }
 
 /** Ends every Controller session issued before [revokedBefore]. Never moves the time backwards. */
-export async function revokeControllerSessions(db: Db, revokedBefore: number): Promise<number> {
+export async function revokeControllerSessions(db: Db, revokedBefore: number, session?: ClientSession): Promise<number> {
   const after = await collections.adminSettings(db).findOneAndUpdate(
     { _id: SESSION_EPOCH },
     [{ $set: { value: { $max: [{ $ifNull: ['$value', 0] }, revokedBefore] }, updatedAt: '$$NOW' } }],
-    { upsert: true, returnDocument: 'after' },
+    { upsert: true, returnDocument: 'after', session },
   );
   return after?.value ?? revokedBefore;
 }

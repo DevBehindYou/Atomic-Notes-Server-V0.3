@@ -101,6 +101,8 @@ export function permitted(actor: Operator, method: string, path: string) {
     case 'POST /energy':
     case 'POST /bulk':
       return cap.finance;
+    case 'POST /operator-audit':
+      return cap.finance || cap.campaign;
     default:
       return false;
   }
