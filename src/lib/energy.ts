@@ -1,4 +1,5 @@
-import { ENERGY } from './energyPolicy.js';
+import { ENERGY, defaults, deployedEconomy } from './energyPolicy.js';
+import { policy } from './controllerPolicy.js';
 import { validateOrderedHistory } from './ledgerSequence.js';
 import { appendLedger } from './ledger.js';
 import { randomUUID } from 'node:crypto';
@@ -30,35 +31,26 @@ import { coinOperationId, coinFingerprint, prepareCoinWallet, readCoinWallet, re
 
 export { ENERGY } from './energyPolicy.js';
 
-export interface NoteLimitTier {
-  /** The note limit this tier grants. */
-  readonly limit: number;
-  /** Shown to the user; matches no other identifier. */
-  readonly name: string;
-  /** Coins to reach this tier from the one before it. 0 for the free starting tier. */
-  readonly costCoins: number;
-}
-
-/**
- * How many notes an account may hold. Every account starts at the first tier. Each later tier costs
- * its own [costCoins] to reach from the one before it — not a flat per-step price, since the last
- * tier is a much bigger jump than the others. No purchase goes past the last tier's [limit].
- */
-export const NOTE_LIMIT_TIERS: readonly NoteLimitTier[] = [
-  { limit: 30, name: 'Tachyon', costCoins: 0 },
-  { limit: 40, name: 'Antimatter', costCoins: 10 },
-  { limit: 50, name: 'Monopole', costCoins: 20 },
-  { limit: 100, name: 'Strangelet', costCoins: 30 },
-] as const;
-
 export const NOTE_LIMIT = {
-  free: NOTE_LIMIT_TIERS[0].limit,
-  ceiling: NOTE_LIMIT_TIERS[NOTE_LIMIT_TIERS.length - 1].limit,
-} as const;
+  free: defaults.tiers[0].limit,
+  get ceiling() { return deployedEconomy().tiers.at(-1)!.limit; },
+};
+
+// Unversioned clients only know the original price table. Replay committed
+// operations before this check, even after a later deployment.
+function requireCurrentQuote(version: string | undefined, kind: 'convert' | 'capacity') {
+  const active = policy();
+  const legacySafe = kind === 'convert'
+    ? active.energy.coinToEnergy === defaults.energy.coinToEnergy
+    : JSON.stringify(active.tiers) === JSON.stringify(defaults.tiers);
+  if (version === undefined ? !legacySafe : version !== active.version) {
+    throw new EnergyError('policy_version_changed');
+  }
+}
 
 export class EnergyError extends Error {
   readonly status = 409;
-  code: 'insufficient_coins' | 'insufficient_energy' | 'energy_cap_exceeded' | 'invalid_amount' | 'note_limit_ceiling';
+  code: 'policy_version_changed' | 'insufficient_coins' | 'insufficient_energy' | 'energy_cap_exceeded' | 'invalid_amount' | 'note_limit_ceiling';
   constructor(code: EnergyError['code']) {
     super(code);
     this.code = code;
@@ -111,7 +103,7 @@ async function getOrInitWallet(db: Db, userId: string): Promise<AtomicUserDoc> {
 export const energyWallet = getOrInitWallet;
 
 /**
- * Whole days of daily energy owed: 1 for a wallet that never had a grant, else one per full 24 hours since the
+ * Whole grant intervals owed: 1 for a wallet that never had a grant, else one per full configured interval since the
  * last scheduled grant. 0 means the next grant is not due yet.
  */
 export function dailyGrantDays(wallet: Pick<AtomicUserDoc, 'lastDailyGrantAt'>, now = new Date()): number {
@@ -151,7 +143,7 @@ async function writeLedger(
  * Apply the configured daily grant on the Server clock up to the wallet's energy cap.
  *
  * Every wallet has a fixed daily grant time: the first grant starts it, and each later grant moves it forward by
- * whole days only. So opening the App later in the day never pushes tomorrow's grant back, and days the App was
+ * whole grant intervals only. So opening the App later in the day never pushes tomorrow's grant back, and days the App was
  * not opened are paid on the next open (still stopped by the cap). A silent no-op when nothing is owed, matching
  * the App's fire-and-forget call on every launch and sync.
  */
@@ -188,13 +180,13 @@ export async function energyGrantDaily(db: Db, userId: string): Promise<void> {
       energyDelta: actualDelta,
       resultingCoins: updated.coins,
       resultingEnergy: updated.energy,
-      note: days > 1 ? `Daily energy grant (${days} days)` : 'Daily energy grant',
+      note: days > 1 ? `Daily energy grant (${days} ${ENERGY.dailyGrantWindowMs === 86_400_000 ? 'days' : 'intervals'})` : 'Daily energy grant',
     }, updated);
   });
 }
 
-/** energy_convert — coins -> energy at 40:1. Hard-rejects if it would exceed the cap. */
-export async function energyConvert(db: Db, userId: string, coins: number, requestId?: string): Promise<void> {
+/** energy_convert — coins -> energy at the quoted rate. Hard-rejects if it would exceed the cap. */
+export async function energyConvert(db: Db, userId: string, coins: number, requestId?: string, version?: string): Promise<void> {
   if (!Number.isSafeInteger(coins) || coins <= 0) throw new EnergyError('invalid_amount');
   await getOrInitWallet(db, userId);
 
@@ -202,6 +194,7 @@ export async function energyConvert(db: Db, userId: string, coins: number, reque
     const col = collections.atomicUsers(db);
     const fingerprint = coinFingerprint('convert', [coins]);
     if (await replayCoinOperation(db, userId, requestId, fingerprint, session)) return;
+    requireCurrentQuote(version, 'convert');
     const current = await col.findOne({ _id: userId }, { session });
     if (!current) throw new EnergyError('invalid_amount');
     const wallet = await prepareCoinWallet(db, current, session);
@@ -238,7 +231,7 @@ export async function energyConvert(db: Db, userId: string, coins: number, reque
  * safe to repeat: when the limit has already moved past it, the purchase went through and the wallet is
  * returned unchanged instead of charging a second time.
  */
-export async function energyUpgradeNoteLimit(db: Db, userId: string, fromLimit: number, requestId?: string): Promise<AtomicUserDoc> {
+export async function energyUpgradeNoteLimit(db: Db, userId: string, fromLimit: number, requestId?: string, version?: string): Promise<AtomicUserDoc> {
   if (!Number.isInteger(fromLimit) || fromLimit < 0) throw new EnergyError('invalid_amount');
   await getOrInitWallet(db, userId);
 
@@ -254,8 +247,9 @@ export async function energyUpgradeNoteLimit(db: Db, userId: string, fromLimit: 
     }
     if (wallet.noteLimit < fromLimit) throw new EnergyError('invalid_amount');
 
-    const tierIndex = NOTE_LIMIT_TIERS.findIndex((t) => t.limit === wallet.noteLimit);
-    const nextTier = tierIndex >= 0 ? NOTE_LIMIT_TIERS[tierIndex + 1] : undefined;
+    requireCurrentQuote(version, 'capacity');
+    // A prior purchase can fall between current tiers or above the new ceiling.
+    const nextTier = deployedEconomy().tiers.find(t => t.limit > wallet.noteLimit);
     if (!nextTier) throw new EnergyError('note_limit_ceiling');
     if (wallet.coins < nextTier.costCoins) throw new EnergyError('insufficient_coins');
 

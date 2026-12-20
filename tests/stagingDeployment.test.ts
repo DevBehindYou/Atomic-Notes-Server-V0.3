@@ -66,6 +66,42 @@ test('the staged daily grant override is bounded and fenced to isolated staging'
   }
 });
 
+test('full policy is strict, staging-only, ordered and canonical across preview and deployment', async () => {
+  const { defaults, deployedEconomy, stagingPolicyVariable: key } = await import('../src/lib/energyPolicy');
+  const { policy, policySnapshot } = await import('../src/lib/controllerPolicy');
+  const { validatePolicyProposal, policyScheduleSchema } = await import('../src/lib/controllerPolicySchedule');
+  const active = policy();
+  const tiers = [defaults.tiers[0], { name: 'Plus', costCoins: 5, limit: 75 }];
+  const energy = { ...defaults.energy, dailyGrant: 9, standardSyncIntervalMs: 60000 };
+  const config = { tiers, energy };
+  const env = { ...synthetic, [key]: JSON.stringify(config) };
+  assert.deepEqual(getStagingEnvIssues(env), []);
+  const input = { action: 'validate', active_version: active.version, app_evidence: 'a'.repeat(40),
+    web_evidence: 'b'.repeat(40), configuration: config };
+  const parsed = policyScheduleSchema.parse(input);
+  assert.ok(parsed.action === 'validate');
+  const target = validatePolicyProposal(parsed);
+  assert.deepEqual(target, policySnapshot({ ...deployedEconomy(env), expiryActivation: active.expiryActivation }));
+  assert.throws(() => validatePolicyProposal({ ...parsed, daily_grant: 3 }), /invalid_policy/);
+  assert.throws(() => validatePolicyProposal({ ...parsed, configuration: defaults }), /policy_unchanged/);
+  assert.throws(() => validatePolicyProposal({ ...parsed, active_version: target.version }), /policy_version_changed/);
+  for (const invalid of [
+    { ...config, expiryActivation: null }, { tiers }, { energy }, { energy, tiers: tiers.slice(1) },
+    ...[{ coinToEnergy: 0 }, { dailyGrant: 121 }, { syncInstantCost: 4 }, { defaultEnergyCap: 5 },
+      { dailyGrantWindowMs: 60001 }, { standardSyncIntervalMs: 604860000 }, { syncStandardCost: 2.5 },
+      { welcomeCoins: 500 }].map(fields => ({ tiers, energy: { ...energy, ...fields } })),
+    ...[{ limit: 30 }, { limit: 1001 }, { costCoins: 0 }, { costCoins: 100001 }, { name: 'tachyon' },
+      { name: ' Plus' }, { name: ' ' }].map(fields => ({ energy, tiers: [tiers[0], { ...tiers[1], ...fields }] })),
+  ]) {
+    assert.equal(policyScheduleSchema.safeParse({ ...input, configuration: invalid }).success, false);
+    assert.ok(getStagingEnvIssues({ ...env, [key]: JSON.stringify(invalid) }).some(i => i.name === key));
+  }
+  for (const invalid of [{ ...env, ATOMIC_STAGING_DAILY_ENERGY_GRANT: '9' }, { ...env, [key]: '{' },
+    { ...env, MONGODB_DB_NAME: 'atomic_notes' }, { ...env, GOOGLE_REDIRECT_URI: 'https://example.org/api/auth/callback' }]) {
+    assert.ok(getStagingEnvIssues(invalid).some(i => i.name === key));
+  }
+});
+
 for (const entry of ['api/index.ts', 'dist/api/index.js']) {
   for (const mode of ['valid', 'invalid']) {
     // This is a functional import gate, not a cold-start performance budget.

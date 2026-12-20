@@ -1,11 +1,11 @@
 import { saveNoteMetadata, saveNoteMetadataBatch, type NoteMetadataEntry } from '../lib/noteMetadata.js';
 import { finishSync, findSync, openSync, recordSyncQuotaRefusal, recordSyncResult, settleAbandonedSyncs, type SyncOperation } from '../lib/syncOperation.js';
 import { currentPerf, runWithPerf, timedDrive } from '../lib/perf.js';
-import { NOTE_LIMIT, ENERGY } from '../lib/energy.js';
+import { NOTE_LIMIT } from '../lib/energy.js';
 import { createHash } from 'node:crypto';
 import { admitLogoutAttempt, findLogoutBatch, openLogoutBatch, settleLogoutBatch,
   completeLogoutAttempt, abortLogoutAttempt } from '../lib/logoutAttempt.js';
-import { logoutBatchSchema, LOGOUT_BOUNDS } from '../lib/logoutContract.js';
+import { logoutBatchCost, logoutBatchSchema, LOGOUT_BOUNDS } from '../lib/logoutContract.js';
 import { inspectLogoutRecovery, readLogoutRecoveryReceipts, commitLogoutRecovery } from '../lib/logoutRecovery.js';
 import { readLogoutRecoveryBody } from '../lib/logoutRecoveryBody.js';
 import { noteContentHash, resolveNoteImportance } from '../lib/contentHash.js';
@@ -40,8 +40,8 @@ export type DriveAdapter = {
   forRequest?: (accessToken: string, refreshToken: string) => DriveCalls;
 };
 
-/** Notes per push request. Matches the most notes an account can hold, so one upload of everything is one request. */
-export const MAX_PUSH_ROWS = NOTE_LIMIT.ceiling;
+/** Protocol bound per request, independent of the account's purchased capacity. */
+export const MAX_PUSH_ROWS = 100;
 /**
  * Drive calls in flight at once within one request. Each write is ~1.5 s of waiting on Google, so they overlap
  * well: 21 notes take 3 rounds instead of 6. Google's per-user quota is far above this; a rate-limit answer is
@@ -179,7 +179,7 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
       batches: z.array(logoutBatchSchema).min(1).max(LOGOUT_BOUNDS.batches) }).strict().parse(await c.req.json());
     const result = await admitLogoutAttempt(await getDb(), c.get('userId'), c.get('sessionToken'), attemptId, batches);
     return c.json({ attemptId: result.attemptId, funding: result.funding, batches: result.batches.length,
-      costPerBatch: result.funding === 'emergency' ? 0 : ENERGY.syncInstantCost });
+      costPerBatch: logoutBatchCost(result) });
   });
   notesRoute.post('/logout-attempt/abort', async c => {
     if (!logoutSync) return c.json({ error: 'logout_sync_unavailable' }, 404);

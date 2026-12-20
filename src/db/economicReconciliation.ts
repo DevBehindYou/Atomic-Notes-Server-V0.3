@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { ENERGY } from '../lib/energyPolicy.js';
 import { ledgerProvenanceIssues } from './ledgerProvenanceInspection.js';
 
 // C27: read-only economic reconciliation. Pure invariant logic over one owner's
@@ -26,7 +25,7 @@ export type LedgerRecord = {
 };
 export type OperationRecord = {
   _id: unknown; mode?: unknown; rowIds?: unknown; charged?: unknown; refunded?: unknown; status?: unknown;
-  results?: unknown; createdAt?: unknown; logoutTagged?: boolean;
+  results?: unknown; createdAt?: unknown; logoutTagged?: boolean; policyCost?: unknown;
 };
 export type LotRecord = { _id: unknown; amount?: unknown; remaining?: unknown; expiresAt?: unknown };
 export type ReceiptRecord = { _id: unknown; allocations?: unknown; createdAt?: unknown };
@@ -200,7 +199,12 @@ const allocationsOf = (receipt: ReceiptRecord): Allocation[] | null => {
   return result;
 };
 const validLot = (lot: LotRecord) => int(lot.amount) && lot.amount >= 0 && int(lot.remaining) && lot.remaining >= 0 && lot.remaining <= lot.amount;
-const syncCost = (mode: unknown) => mode === 'instant' ? ENERGY.syncInstantCost : mode === 'standard' ? ENERGY.syncStandardCost : null;
+function syncCost({ mode, policyCost }: OperationRecord) {
+  if (mode !== 'instant' && mode !== 'standard') return null;
+  // Pre-CT31 prices are historical facts, independent of the deployed defaults.
+  if (policyCost === undefined) return mode === 'instant' ? 10 : 5;
+  return int(policyCost) && policyCost >= 1 && policyCost <= 120 ? policyCost : null;
+}
 
 export function reconcileOwner(bundle: OwnerBundle, context: ReconcileContext, tally: Tally): void {
   const { wallet, ledger, operations, lots, receipts } = bundle;
@@ -241,7 +245,7 @@ export function reconcileOwner(bundle: OwnerBundle, context: ReconcileContext, t
   }
 
   for (const op of operations) {
-    const cost = syncCost(op.mode);
+    const cost = syncCost(op);
     const rowCount = Array.isArray(op.rowIds) ? op.rowIds.length : null;
     if (cost === null || rowCount === null || !int(op.charged)) tally.add('sync_charge_policy', 'discrepant', 'malformed_operation', op._id);
     else if (rowCount === 0) tally.add('sync_charge_policy', op.charged === 0 ? 'conforming' : 'discrepant', op.charged === 0 ? null : 'charged_without_rows', op._id);

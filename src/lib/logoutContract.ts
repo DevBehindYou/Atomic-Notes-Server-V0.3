@@ -8,6 +8,7 @@ import { remoteNoteRowSchema } from '../types/noteWire.js';
 export const LOGOUT_BOUNDS = { batches: 5, rowsPerBatch: 50, bytesPerBatch: 2_500_000 } as const;
 const safePositive = z.number().refine(Number.isInteger).positive().max(Number.MAX_SAFE_INTEGER);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
+const instantPrice = z.number().int().min(1).max(120);
 export const logoutBatchSchema = z.object({
   requestId: z.guid(), fingerprint: digest,
   rowIds: z.array(z.guid()).min(1).max(LOGOUT_BOUNDS.rowsPerBatch),
@@ -18,6 +19,7 @@ export const logoutBatchSchema = z.object({
 export const logoutAttemptSchema = z.object({
   _id: z.string(), format: z.literal(1), userId: z.guid(), attemptId: z.guid(),
   sessionHash: digest, funding: z.enum(['paid', 'emergency']),
+  instantCost: instantPrice.optional(),
   batches: z.array(logoutBatchSchema).min(1).max(LOGOUT_BOUNDS.batches),
   state: z.enum(['prepared', 'completed', 'aborted']), createdAt: z.date(), updatedAt: z.date(),
 }).strict().superRefine((attempt, ctx) => {
@@ -31,13 +33,21 @@ export const logoutAttemptSchema = z.object({
 });
 export type LogoutAttempt = z.infer<typeof logoutAttemptSchema>;
 
-/** Pure policy only. The future caller must supply a fresh Server wallet after
- * daily grant, under the same transaction/lock as durable attempt admission.
- */
-export function selectLogoutFunding(energy: number, batchCount: number): LogoutAttempt['funding'] {
+// Attempts admitted before CT31 used a fixed instant price, even across a deployment.
+export const logoutInstantCost = (attempt: LogoutAttempt) => attempt.instantCost ?? 10;
+export const logoutBatchCost = (attempt: LogoutAttempt) =>
+  attempt.funding === 'emergency' ? 0 : logoutInstantCost(attempt);
+
+export function matchesLogoutCharge(attempt: LogoutAttempt, operation: SyncOperation) {
+  return operation.charged === logoutBatchCost(attempt) &&
+    (operation.policyCost === undefined ? 10 : operation.policyCost) === logoutInstantCost(attempt);
+}
+
+/** Use the post-grant wallet and the same price stored at admission. */
+export function selectLogoutFunding(energy: number, batchCount: number, instantCost = ENERGY.syncInstantCost): LogoutAttempt['funding'] {
   if (!Number.isSafeInteger(energy) || energy < 0 || !Number.isInteger(batchCount) ||
       batchCount < 1 || batchCount > LOGOUT_BOUNDS.batches) throw new Error('invalid_logout_budget');
-  return energy >= ENERGY.syncInstantCost * batchCount ? 'paid' : 'emergency';
+  return energy >= instantPrice.parse(instantCost) * batchCount ? 'paid' : 'emergency';
 }
 
 /** Wire-specific fixed ordering; no generic user-defined objects/prototypes.
@@ -77,7 +87,6 @@ export function logoutReceiptsComplete(input: unknown, sessionHash: string, oper
         new Set(operation.results.map(r => r.id)).size !== batch.rowIds.length ||
         operation.results.some(r => !r.ok || !batch.rowIds.includes(r.id) ||
           !Number.isSafeInteger(r.version) || r.version! < 1)) return false;
-    return operation.refunded === 0 && operation.charged ===
-      (attempt.funding === 'emergency' ? 0 : ENERGY.syncInstantCost);
+    return operation.refunded === 0 && matchesLogoutCharge(attempt, operation);
   });
 }

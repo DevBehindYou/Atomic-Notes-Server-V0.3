@@ -18,7 +18,7 @@ process.env.TOKEN_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
 delete process.env.COIN_EXPIRY_ACTIVATED_AT;
 const { getDb, closeDb, withTransaction } = await import('../src/db/mongo.js');
 const { collections, ensureIndexes } = await import('../src/db/collections.js');
-const { energyEnsure, energyConvert, energyGrantDaily, energyUpgradeNoteLimit } = await import('../src/lib/energy.js');
+const { ENERGY, energyEnsure, energyConvert, energyGrantDaily, energyUpgradeNoteLimit } = await import('../src/lib/energy.js');
 const { beginSync, debitSyncInSession, finishSync, fingerprintOf, recordSyncResult } = await import('../src/lib/syncOperation.js');
 const { prepareCoinWallet } = await import('../src/lib/coinLots.js');
 const { coinExpiry } = await import('../src/lib/coinPolicy.js');
@@ -90,8 +90,18 @@ test('reconciliation counts replay, legacy, refund and expiry cases exactly and 
     await energyEnsure(db, A);
     await energyConvert(db, A, 2);
     await energyConvert(db, A, 1); // 120 energy: the cap
-    await settle(await debit(A, 'instant', rowsOf(1)), [true]);
-    await settle(await debit(A, 'standard', rowsOf(1)), [true]);
+    // Preserve the 15 combined debit for the capped refund below. The runner must project
+    // both stored prices after the active policy returns to 10 and 5.
+    const instant = t.mock.getter(ENERGY, 'syncInstantCost', () => 11);
+    const standard = t.mock.getter(ENERGY, 'syncStandardCost', () => 4);
+    const firstInstant = await debit(A, 'instant', rowsOf(1));
+    const firstStandard = await debit(A, 'standard', rowsOf(1));
+    instant.mock.restore();
+    standard.mock.restore();
+    assert.equal(firstInstant.operation.policyCost, 11);
+    assert.equal(firstStandard.operation.policyCost, 4);
+    await settle(firstInstant, [true]);
+    await settle(firstStandard, [true]);
     const capped = await debit(A, 'instant', rowsOf(1));
     await energyGrantDaily(db, A); // lands between the charge and the refund, filling the cap
     const cappedResult = await settle(capped, [false]);

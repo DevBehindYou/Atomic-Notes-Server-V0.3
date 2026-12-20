@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { ClientSession, Db } from 'mongodb';
 import { z } from 'zod';
 import { policy, policySnapshot } from './controllerPolicy.js';
+import { economyConfiguration, type EconomyConfiguration } from './energyPolicy.js';
 import { auditGuid } from './controllerOperatorAudit.js';
 import { httpError } from './httpError.js';
 import type { Operator } from './operatorPolicy.js';
@@ -12,7 +13,8 @@ const version = z.string().regex(/^[a-f0-9]{16}$/);
 const commit = z.string().regex(/^[a-f0-9]{40}$/).refine(value => value !== '0'.repeat(40));
 const instant = z.iso.datetime({ precision: 3 });
 const proposal = {
-  daily_grant: z.number().int().positive(),
+  daily_grant: z.number().int().positive().optional(),
+  configuration: economyConfiguration.optional(),
   app_evidence: commit,
   web_evidence: commit,
 };
@@ -24,7 +26,8 @@ export const policyScheduleSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('schedule_rollback'), ...change, planned_at: instant }).strict(),
   z.object({ action: z.literal('cancel'), ...change }).strict(),
   z.object({ action: z.literal('record_deployment'), ...change }).strict(),
-]);
+]).refine(input => (input.action !== 'validate' && input.action !== 'schedule') ||
+  (input.configuration === undefined) !== (input.daily_grant === undefined));
 type Input = z.infer<typeof policyScheduleSchema>;
 type Change = Exclude<Input, { action: 'list' | 'validate' }>;
 type Policy = ReturnType<typeof policy>;
@@ -45,9 +48,17 @@ const empty: Head = { _id: 'economy', revision: 0, pending: null, last_deployed:
 
 export function validatePolicyProposal(input: {
   active_version: string;
-  daily_grant: number;
+  daily_grant?: number;
+  configuration?: EconomyConfiguration;
 }, active = policy()) {
   if (input.active_version !== active.version) throw httpError('policy_version_changed', 409);
+  if (input.configuration !== undefined) {
+    if (input.daily_grant !== undefined) throw httpError('invalid_policy', 409);
+    const target = policySnapshot({ ...input.configuration, expiryActivation: active.expiryActivation });
+    if (target.version === active.version) throw httpError('policy_unchanged', 409);
+    return target;
+  }
+  if (input.daily_grant === undefined) throw httpError('invalid_policy', 409);
   if (input.daily_grant > active.energy.defaultEnergyCap) throw httpError('daily_grant_above_cap', 409);
   if (input.daily_grant === active.energy.dailyGrant) throw httpError('policy_unchanged', 409);
   return policySnapshot({

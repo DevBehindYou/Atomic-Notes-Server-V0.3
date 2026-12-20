@@ -41,7 +41,7 @@ function streams(db: Db, session: ClientSession | undefined, owner: string | und
       note: { $cond: [{ $eq: [{ $type: '$note' }, 'string'] }, '', '$note'] },
       syncRefund: { $eq: ['$note', SYNC_REFUND_NOTE] } }) },
     { name: 'operations', key: 'userId', cursor: run('sync_operations', 'userId', {
-      userId: 1, mode: 1, rowIds: 1, charged: 1, refunded: 1, status: 1, createdAt: 1, 'results.id': 1, 'results.ok': 1,
+      userId: 1, mode: 1, rowIds: 1, policyCost: 1, charged: 1, refunded: 1, status: 1, createdAt: 1, 'results.id': 1, 'results.ok': 1,
       logoutTagged: { $ne: [{ $type: '$logoutAttemptId' }, 'missing'] } }) },
     { name: 'lots', key: 'userId', cursor: run('coin_lots', 'userId', { userId: 1, amount: 1, remaining: 1, expiresAt: 1 }) },
     { name: 'receipts', key: 'userId', cursor: run('coin_operations', 'userId', { userId: 1, allocations: 1, createdAt: 1 }) },
