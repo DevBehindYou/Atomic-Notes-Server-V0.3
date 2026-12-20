@@ -49,6 +49,7 @@ settings only; it is not a usable credential set and is never auto-loaded.
 | `ALLOWED_ORIGIN` | Optional comma-separated exact HTTPS browser origins. Leave unset for native-only tests; use only intended staging browser origins if needed. CORS does not authenticate native apps. |
 | `ATOMIC_LOGOUT_SYNC_ENABLED` | Optional `true` or `false`. Leave unset for the existing default behavior unless the accepted staging test plan specifically enables it. |
 | `COIN_EXPIRY_ACTIVATED_AT` | Leave unset for baseline staging. Activating coin-expiry policy is a separate, explicit acceptance decision. |
+| `ATOMIC_STAGING_DAILY_ENERGY_GRANT` | Optional whole number from 1 to 120 for a daily-grant rehearsal. Requires the dedicated staging callback and database name. The default is 20. Record the policy schedule before deploying the override and restore the prior deployment and project configuration after the rehearsal. |
 
 `NODE_ENV`/`VERCEL_ENV` are platform-managed. `PORT` is local-development only.
 No Vercel token, bypass secret, MongoDB URI, OAuth secret, token-encryption key,

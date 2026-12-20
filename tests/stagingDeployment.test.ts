@@ -53,6 +53,19 @@ test('deployment source retains explicit single-function Node 22 configuration a
   assert.match(readFileSync('public/robots.txt', 'utf8'), /Disallow: \//);
 });
 
+test('the staged daily grant override is bounded and fenced to isolated staging', () => {
+  const name = 'ATOMIC_STAGING_DAILY_ENERGY_GRANT';
+  const configured = { ...synthetic, [name]: '21' };
+  assert.deepEqual(getStagingEnvIssues(configured), []);
+  for (const env of [
+    ...['0', '121', '21.5', '021', ' 21', ''].map(value => ({ ...synthetic, [name]: value })),
+    { ...configured, MONGODB_DB_NAME: 'atomic_notes' },
+    { ...configured, GOOGLE_REDIRECT_URI: 'https://production.example/api/auth/callback' },
+  ]) {
+    assert.ok(getStagingEnvIssues(env).some(issue => issue.name === name));
+  }
+});
+
 for (const entry of ['api/index.ts', 'dist/api/index.js']) {
   for (const mode of ['valid', 'invalid']) {
     // This is a functional import gate, not a cold-start performance budget.

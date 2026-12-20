@@ -148,7 +148,7 @@ async function writeLedger(
 }
 
 /**
- * energy_grant_daily: +20 energy for every day, server-clock-enforced, up to the energy cap.
+ * Apply the configured daily grant on the Server clock up to the wallet's energy cap.
  *
  * Every wallet has a fixed daily grant time: the first grant starts it, and each later grant moves it forward by
  * whole days only. So opening the App later in the day never pushes tomorrow's grant back, and days the App was

@@ -63,6 +63,8 @@ function limitsToWire() {
     sync_standard_cost: ENERGY.syncStandardCost,
     sync_instant_cost: ENERGY.syncInstantCost,
     sync_standard_interval_seconds: ENERGY.standardSyncIntervalMs / 1000,
+    daily_grant_energy: ENERGY.dailyGrant,
+    daily_grant_interval_seconds: ENERGY.dailyGrantWindowMs / 1000,
   };
 }
 

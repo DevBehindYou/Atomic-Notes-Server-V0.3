@@ -649,6 +649,59 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     assert.equal(await collections.notifications(db).findOne({ _id: publicId }), null);
   });
 
+  await t.test('daily grant wire values, ledger and policy agree through a staged change and rollback', async () => {
+    if (!localReplicaSet) return;
+    const account = await user();
+    const name = 'ATOMIC_STAGING_DAILY_ENERGY_GRANT';
+    const oldGrant = process.env[name];
+    const oldCallback = process.env.GOOGLE_REDIRECT_URI;
+    const { policy } = await import('../src/lib/controllerPolicy');
+    // The client is already bound to this suite's disposable database. The
+    // environment simulates the dedicated deployment fence without connecting to it.
+    assert.equal(db.databaseName, databaseName);
+    process.env.MONGODB_DB_NAME = 'atomic_notes_app_staging_fixture';
+    process.env.GOOGLE_REDIRECT_URI = 'https://atomic-notes-app-server-staging.vercel.app/api/auth/callback';
+    try {
+      let baselineVersion: string | undefined;
+      for (const amount of [20, 21, 20]) {
+        if (amount === 20) delete process.env[name];
+        else process.env[name] = String(amount);
+        await energyEnsure(db, account.id);
+        const wallets = collections.atomicUsers(db);
+        await wallets.updateOne({ _id: account.id }, {
+          $set: { energy: 0, lastDailyGrantAt: new Date(Date.now() - 86_401_000) },
+        });
+        const response = await request('/energy', 'GET', undefined, account.token);
+        assert.equal(response.status, 200);
+        const state = await response.json() as {
+          wallet: { energy: number; energy_cap: number };
+          limits: { daily_grant_energy: number; daily_grant_interval_seconds: number; sync_standard_cost: number };
+          history: { kind: string; energy_delta: number }[];
+        };
+        assert.equal(state.wallet.energy, amount);
+        assert.equal(state.wallet.energy_cap, 120);
+        assert.equal(state.limits.daily_grant_energy, amount);
+        assert.equal(state.limits.daily_grant_interval_seconds, 86400);
+        assert.equal(state.limits.sync_standard_cost, 5);
+        assert.equal(state.history[0].kind, 'daily_grant');
+        assert.equal(state.history[0].energy_delta, amount);
+        const active = policy();
+        assert.equal(active.energy.dailyGrant, amount);
+        baselineVersion ??= active.version;
+        assert.equal(active.version === baselineVersion, amount === 20);
+        const again = await request('/energy', 'GET', undefined, account.token);
+        assert.equal((await again.json() as typeof state).wallet.energy, amount);
+      }
+      assert.equal(await collections.energyLedger(db).countDocuments({ userId: account.id, kind: 'daily_grant' }), 3);
+    } finally {
+      process.env.MONGODB_DB_NAME = databaseName;
+      if (oldGrant === undefined) delete process.env[name];
+      else process.env[name] = oldGrant;
+      if (oldCallback === undefined) delete process.env.GOOGLE_REDIRECT_URI;
+      else process.env.GOOGLE_REDIRECT_URI = oldCallback;
+    }
+  });
+
   await t.test('literal email lookup, vault insert-only contract and session revocation', async () => {
     const account = await user('a+b@example.com');
     const energyResponse = await request('/energy', 'GET', undefined, account.token);
