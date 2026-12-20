@@ -3,10 +3,10 @@ import type { ClientSession, Db } from 'mongodb';
 import { z } from 'zod';
 import { collections, type SessionDoc } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
-import { dailyGrantDue, energyGrantDaily, energyWallet } from './energy.js';
+import { dailyGrantDue, ENERGY, energyGrantDaily, energyWallet } from './energy.js';
 import { debitSyncInSession, finishSyncInSession, syncOperations, type SyncOperation } from './syncOperation.js';
 import { logoutAttemptSchema, logoutBatchSchema, logoutBatchFingerprint, logoutReceiptsComplete,
-  LOGOUT_BOUNDS, selectLogoutFunding, type LogoutAttempt } from './logoutContract.js';
+  LOGOUT_BOUNDS, logoutInstantCost, selectLogoutFunding, type LogoutAttempt } from './logoutContract.js';
 import { remoteNoteRowSchema } from '../types/noteWire.js';
 
 /** Rollout-gated helpers: callers must hold the notes lock and reconcile older work.
@@ -81,8 +81,9 @@ export async function admitLogoutAttempt(db: Db, user: unknown, rawToken: string
       throw denied('logout_revision_exhausted');
     }
     const now = new Date();
+    const instantCost = ENERGY.syncInstantCost;
     const document = logoutAttemptSchema.parse({ _id: ctx.id, format: 1, userId: ctx.userId, attemptId: ctx.attemptId,
-      sessionHash: ctx.sessionHash, funding: selectLogoutFunding(wallet.energy, batches.length),
+      sessionHash: ctx.sessionHash, instantCost, funding: selectLogoutFunding(wallet.energy, batches.length, instantCost),
       batches, state: 'prepared', createdAt: now, updatedAt: now });
     // Serialize against concurrent wallet writes without granting/debiting Energy.
     const walletFence = await collections.atomicUsers(db).updateOne({ _id: ctx.userId, energy: wallet.energy },
@@ -116,11 +117,12 @@ export async function openLogoutBatch(db: Db, user: unknown, rawToken: string, a
     if (await syncOperations(db).findOne({ userId: ctx.userId, status: 'pending' }, { session })) throw denied('logout_reconciliation_required');
     await touchSession(db, ctx, session, seen);
     let operation: SyncOperation;
+    const instantCost = logoutInstantCost(admitted);
     if (admitted.funding === 'paid') {
-      operation = await debitSyncInSession(db, ctx.userId, requestId, rows, 'instant', fingerprint, new Date(), session);
+      operation = await debitSyncInSession(db, ctx.userId, requestId, rows, 'instant', fingerprint, new Date(), session, instantCost);
     } else {
       operation = { _id: id, userId: ctx.userId, fingerprint, mode: 'instant', rowIds: rows.map(r => r.id),
-        charged: 0, refunded: 0, createdAt: new Date(), previousStandardAt: null, status: 'pending', results: [] };
+        policyCost: instantCost, charged: 0, refunded: 0, createdAt: new Date(), previousStandardAt: null, status: 'pending', results: [] };
       await syncOperations(db).insertOne(operation, { session });
     }
     const bound = { ...operation, logoutAttemptId: ctx.id, logoutSessionHash: ctx.sessionHash };

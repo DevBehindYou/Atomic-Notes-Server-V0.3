@@ -1212,6 +1212,33 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
       assert.deepEqual(older.history.map(row => row.revision), [2,1]);
       assert.equal(older.next, null);
       assert.deepEqual(policy(), active);
+
+      const configuration = { energy: { ...active.energy, coinToEnergy: 16, dailyGrantWindowMs: 3600000,
+        syncStandardCost: 4, syncInstantCost: 9, standardSyncIntervalMs: 300000, defaultEnergyCap: 110 },
+        tiers: [active.tiers[0], { limit: 125, name: 'Custom', costCoins: 13 }] };
+      const proposal = { ...preview, daily_grant: undefined, configuration };
+      await send({ ...preview, configuration }, 400);
+      await send({ ...proposal, configuration: undefined }, 400);
+      await send({ ...proposal, configuration: { ...configuration, wallet: {} } }, 400);
+      const verified = await send<{ target: typeof active }>(proposal);
+      assert.deepEqual(verified.target.energy, configuration.energy);
+      assert.deepEqual(verified.target.tiers, configuration.tiers);
+      const plan = { ...proposal, action: 'schedule', revision: 12, request_id: randomUUID(),
+        planned_at: planned.toISOString() };
+      const saved = await send(plan);
+      assert.deepEqual(await send(plan), saved);
+      await send({ ...plan, configuration: { ...configuration, energy: active.energy } }, 409);
+      const read = () => send<Awaited<ReturnType<typeof listPolicySchedule>>>({ action: 'list' });
+      assert.deepEqual((await read()).pending?.to, verified.target);
+      await simulate({ ...operation, request_id: randomUUID(), revision: 13, active_version: verified.target.version },
+        after, verified.target);
+      await simulate({ ...rollback, request_id: randomUUID(), revision: 14, active_version: verified.target.version },
+        after, verified.target);
+      const reverting = await read();
+      assert.equal(reverting.pending?.rollback_of, saved.plan_id);
+      assert.deepEqual(reverting.pending?.to, active);
+      await simulate({ ...settled, request_id: randomUUID(), revision: 15 }, afterRollback, active);
+      assert.equal((await read()).pending, null);
     });
   } finally {
     if (owned) await db.dropDatabase();

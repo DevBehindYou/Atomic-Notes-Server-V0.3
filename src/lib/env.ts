@@ -1,5 +1,5 @@
 import { credentialEnvIssues } from './crypto.js';
-import { stagingDailyGrantProblem, stagingDailyGrantVariable } from './energyPolicy.js';
+import { deployedEconomy, stagingPolicyVariable, stagingDailyGrantVariable } from './energyPolicy.js';
 
 export type EnvIssue = { name: string; problem: string };
 
@@ -27,8 +27,10 @@ export function getEnvIssues(env: NodeJS.ProcessEnv = process.env): EnvIssue[] {
   if (!missing('ADMIN_API_KEY') && Buffer.byteLength(env.ADMIN_API_KEY!) < 32) {
     issues.push({ name: 'ADMIN_API_KEY', problem: 'must contain at least 32 bytes' });
   }
-  const grantProblem = stagingDailyGrantProblem(env);
-  if (grantProblem) issues.push({ name: stagingDailyGrantVariable, problem: grantProblem });
+  try { deployedEconomy(env); } catch {
+    const name = env[stagingPolicyVariable] === undefined ? stagingDailyGrantVariable : stagingPolicyVariable;
+    issues.push({ name, problem: 'invalid or conflicting staging policy, database or callback' });
+  }
   return issues;
 }
 

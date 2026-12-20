@@ -1490,6 +1490,73 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     } finally { failDelete = false; }
   });
 
+  await t.test('configured pricing protects prior capacity, rejects stale spend and replays after rollback', async () => {
+    if (!localReplicaSet) return;
+    const { policy } = await import('../src/lib/controllerPolicy');
+    const { assertSyncWindow } = await import('../src/lib/syncOperation');
+    const original = policy();
+    const prior = await user();
+    await energyEnsure(db, prior.id);
+    const wallets = collections.atomicUsers(db);
+    await wallets.updateOne({ _id: prior.id }, { $set: { noteLimit: 200 } });
+    const oldEnv = { ...process.env };
+    const name = 'ATOMIC_STAGING_ECONOMY_POLICY';
+    try {
+      assert.equal(db.databaseName, databaseName);
+      process.env.MONGODB_DB_NAME = 'atomic_notes_app_staging_fixture';
+      process.env.GOOGLE_REDIRECT_URI = 'https://atomic-notes-app-server-staging.vercel.app/api/auth/callback';
+      const configuration = {
+        energy: { ...original.energy, dailyGrant: 7, defaultEnergyCap: 90, coinToEnergy: 12,
+          syncStandardCost: 3, syncInstantCost: 6, dailyGrantWindowMs: 1800000, standardSyncIntervalMs: 600000 },
+        tiers: [original.tiers[0], { limit: 65, name: 'New capacity', costCoins: 2 },
+          { limit: 150, name: 'Extended', costCoins: 3 }],
+      };
+      process.env[name] = JSON.stringify(configuration);
+      const active = policy();
+      assert.notEqual(active.version, original.version);
+      const account = await user();
+      const read = async (token: string) => json(await request('/energy', 'GET', undefined, token));
+      const initial = await read(account.token);
+      assert.deepEqual([initial.wallet.energy, initial.wallet.energy_cap, initial.wallet.note_limit], [7, 90, 30]);
+      assert.deepEqual([initial.limits.policy_version, initial.limits.coin_to_energy, initial.limits.sync_standard_cost,
+        initial.limits.sync_instant_cost, initial.limits.sync_standard_interval_seconds, initial.limits.daily_grant_interval_seconds,
+        initial.limits.note_limit_ceiling], [active.version, 12, 3, 6, 600, 1800, 150]);
+      const legacy = await read(prior.token);
+      assert.deepEqual([legacy.wallet.note_limit, legacy.wallet.energy_cap], [200, 120]);
+      await wallets.updateOne({ _id: account.id }, { $set: { noteLimit: 40, lastDailyGrantAt: new Date(Date.now() - 1801000) } });
+      assert.equal((await read(account.token)).wallet.energy, 14);
+      const at = new Date();
+      assert.throws(() => assertSyncWindow('standard', { lastStandardSyncAt: at }, new Date(+at + 599999)), /sync_cooldown/);
+      assert.doesNotThrow(() => assertSyncWindow('standard', { lastStandardSyncAt: at }, new Date(+at + 600000)));
+      const buy = (body: object) => request('/energy/note-limit', 'POST', body, account.token);
+      const convert = (body: object) => request('/energy/convert', 'POST', body, account.token);
+      for (const quote of [{}, { policy_version: original.version }]) {
+        for (const response of [await convert({ coins: 1, ...quote }), await buy({ from_limit: 40, ...quote })]) {
+          assert.equal(response.status, 409);
+          assert.equal((await json(response)).error, 'policy_version_changed');
+        }
+      }
+      assert.equal((await wallet(account.id)).coins, 5);
+      const debit = { request_id: randomUUID(), policy_version: active.version, coins: 1 };
+      const upgrade = { request_id: randomUUID(), policy_version: active.version, from_limit: 40 };
+      assert.equal((await json(await convert(debit))).wallet.energy, 26);
+      assert.equal((await json(await buy(upgrade))).wallet.note_limit, 65);
+      assert.equal((await wallet(account.id)).coins, 2);
+      delete process.env[name];
+      assert.deepEqual(policy(), original);
+      assert.equal((await convert(debit)).status, 200);
+      assert.equal((await buy(upgrade)).status, 200);
+      const restored = (await read(account.token)).wallet;
+      assert.deepEqual([restored.coins, restored.energy, restored.note_limit, restored.energy_cap], [2, 26, 65, 90]);
+      assert.equal((await read(prior.token)).wallet.note_limit, 200);
+    } finally {
+      for (const key of [name, 'MONGODB_DB_NAME', 'GOOGLE_REDIRECT_URI']) {
+        if (oldEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = oldEnv[key];
+      }
+    }
+  });
+
   await t.test('note capacity is bought one tier at a time, the last tier costs more, and a repeated call charges once', async () => {
     const account = await user();
     const upgrade = (from: number) => request('/energy/note-limit', 'POST', { from_limit: from }, account.token);

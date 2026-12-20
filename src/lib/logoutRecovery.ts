@@ -3,9 +3,8 @@ import type { ClientSession, Db } from 'mongodb';
 import { z } from 'zod';
 import { collections, type SessionDoc } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
-import { ENERGY } from './energyPolicy.js';
 import { logoutAttempts } from './logoutAttempt.js';
-import { LOGOUT_BOUNDS, logoutAttemptSchema, logoutBatchSchema, logoutReceiptsComplete } from './logoutContract.js';
+import { LOGOUT_BOUNDS, logoutAttemptSchema, logoutBatchSchema, logoutReceiptsComplete, matchesLogoutCharge } from './logoutContract.js';
 import { syncOperations, type SyncOperation, type SyncResult } from './syncOperation.js';
 
 const denied = (code: string) => Object.assign(new Error(code), { status: 409 });
@@ -95,13 +94,12 @@ async function readLogoutRecoveryInSession(db: Db, user: unknown, currentToken: 
     if (operations.length !== batches.length) throw denied('logout_recovery_receipt_missing');
     const summaries = batches.map(batch => {
       const operation = operations.find(row => row._id === `${userId}:${batch.requestId}`) as BoundOperation;
-      const cost = saved.funding === 'emergency' ? 0 : ENERGY.syncInstantCost;
       if (operation.status !== 'complete' || operation.mode !== 'instant' ||
           operation.logoutAttemptId !== id || operation.logoutSessionHash !== previousHash ||
           operation.fingerprint !== batch.fingerprint ||
           !Array.isArray(operation.rowIds) || operation.rowIds.length !== batch.rowIds.length ||
           operation.rowIds.some((noteId, index) => noteId !== batch.rowIds[index]) ||
-          !whole(operation.charged) || operation.charged !== cost ||
+          !whole(operation.charged) || !matchesLogoutCharge(saved, operation) ||
           !whole(operation.refunded) || operation.refunded > operation.charged ||
           !Array.isArray(operation.results) || operation.results.length !== batch.rowIds.length ||
           operation.results.some(result => !result || typeof result !== 'object' || typeof result.id !== 'string') ||

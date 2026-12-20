@@ -83,6 +83,25 @@ test('paid completion requires the existing instant charge with no refund', () =
   assert.equal(logoutReceiptsComplete(paid, attempt.sessionHash, [operation]), false);
   assert.equal(logoutReceiptsComplete(paid, attempt.sessionHash, [{ ...operation, charged: 10, refunded: 10 }]), false);
 });
+test('logout funding and receipts use one admitted instant price for all batches', () => {
+  for (const instantCost of [1, 17, 120]) {
+    assert.equal(selectLogoutFunding(instantCost * 2, 2, instantCost), 'paid');
+    assert.equal(selectLogoutFunding(instantCost * 2 - 1, 2, instantCost), 'emergency');
+    const paid = { ...attempt, funding: 'paid', instantCost };
+    const receipt = { ...operation, charged: instantCost, policyCost: instantCost };
+    assert.equal(logoutReceiptsComplete(paid, attempt.sessionHash, [receipt]), true);
+    assert.equal(logoutReceiptsComplete(paid, attempt.sessionHash, [{ ...receipt, charged: 10 }]), false);
+    assert.equal(logoutReceiptsComplete(paid, attempt.sessionHash, [{ ...receipt, policyCost: 10 }]), false);
+    assert.equal(logoutReceiptsComplete({ ...attempt, instantCost }, attempt.sessionHash, [{ ...receipt, charged: 0 }]), true);
+    assert.equal(logoutReceiptsComplete({ ...attempt, funding: 'paid' }, attempt.sessionHash, [receipt]), false);
+  }
+});
+test('malformed logout prices cannot fall back to legacy pricing', () => {
+  for (const instantCost of [0, -1, 1.5, 121, NaN, Infinity, '10', null]) {
+    assert.equal(logoutAttemptSchema.safeParse({ ...attempt, instantCost }).success, false);
+    if (typeof instantCost === 'number') assert.throws(() => selectLogoutFunding(10, 1, instantCost));
+  }
+});
 test('foreign sessions owners pending and mismatched receipts cannot authorize logout', () => {
   assert.equal(logoutReceiptsComplete(attempt, 'b'.repeat(64), [operation]), false);
   for (const fields of [{ status: 'pending' as const }, { userId: attemptId }, { fingerprint: 'b'.repeat(64) },

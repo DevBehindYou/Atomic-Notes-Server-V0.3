@@ -17,7 +17,7 @@ import { directorySchema, listUsers } from '../lib/adminDirectory.js';
 import { batchSchema, handleBatch, recordDirectReceipt } from '../lib/controllerBatches.js';
 import { logEvent } from '../lib/logs.js';
 import { getEnvIssues } from '../lib/env.js';
-import { NOTE_LIMIT } from '../lib/energy.js';
+import { ENERGY, NOTE_LIMIT } from '../lib/energy.js';
 import { coinDetails, coinFingerprint, coinOperationId, creditCoinLot, prepareCoinWallet, readCoinWallet, recordCoinOperation, replayCoinOperation, requireCoinRequestId, spendCoinLots } from '../lib/coinLots.js';
 import { AUDIENCES, audienceUserIds } from '../lib/notificationFeed.js';
 import { checkLogin, controllerSessionEpoch, recordLoginFailure, recordLoginSuccess, revokeControllerSessions } from '../lib/controllerLogin.js';
@@ -164,7 +164,7 @@ admin.get('/user', async (c) => {
     coins: details?.enabled ? details.coins : wallet?.coins ?? 0,
     coin_details: details,
     energy: wallet?.energy ?? 0,
-    energy_cap: wallet?.energyCap ?? 120,
+    energy_cap: wallet?.energyCap ?? ENERGY.defaultEnergyCap,
     last_daily_grant_at: wallet?.lastDailyGrantAt?.toISOString() ?? null,
   });
 });
@@ -233,7 +233,7 @@ admin.post('/energy', async (c) => {
     let wallet = await col.findOne({ _id: userId }, { session });
     const walletExisted = Boolean(wallet);
     if (!wallet) {
-      wallet = { _id: userId, username: '', noteLimit: NOTE_LIMIT.free, coins: 0, energy: 0, energyCap: 120,
+      wallet = { _id: userId, username: '', noteLimit: NOTE_LIMIT.free, coins: 0, energy: 0, energyCap: ENERGY.defaultEnergyCap,
         lastDailyGrantAt: null, lastStandardSyncAt: null, createdAt: now };
       await col.updateOne({ _id: userId }, { $setOnInsert: wallet }, { session, upsert: true });
     }
@@ -241,7 +241,7 @@ admin.post('/energy', async (c) => {
     requireCoinRequestId(wallet, body.request_id);
     const curCoins = wallet?.coins ?? 0;
     const curEnergy = wallet?.energy ?? 0;
-    const cap = wallet?.energyCap ?? 120;
+    const cap = wallet?.energyCap ?? ENERGY.defaultEnergyCap;
     if (actor.role !== 'owner' && curCoins + body.coins_delta < 0) throw httpError('insufficient_coins', 409);
     const newCoins = Math.max(0, curCoins + body.coins_delta);
     if (!Number.isSafeInteger(newCoins)) throw httpError('invalid_amount', 409);
@@ -255,7 +255,7 @@ admin.post('/energy', async (c) => {
         $setOnInsert: {
           username: '',
           noteLimit: NOTE_LIMIT.free,
-          energyCap: 120,
+          energyCap: ENERGY.defaultEnergyCap,
           lastDailyGrantAt: null,
           lastStandardSyncAt: null,
           createdAt: new Date(),

@@ -44,6 +44,26 @@ const counts = (r: ReturnType<typeof run>, id: InvariantId) => {
 const spend = (minute: number, amount = 10) => ({ kind: 'spend', energyDelta: -amount, minute });
 const syncRefund = (minute: number, amount: number) => ({ kind: 'admin_adjust', energyDelta: amount, syncRefund: true, minute });
 
+test('historical sync charges use the recorded mode price and fixed pre-CT31 prices', () => {
+  const result = run(bundle({ operations: [
+    op(1), op(2, { mode: 'standard', charged: 5 }),
+    op(3, { mode: 'standard', policyCost: 1, charged: 1 }), op(4, { policyCost: 120, charged: 120 }),
+    op(5, { policyCost: 17, charged: 0, logoutTagged: true }), op(6, { policyCost: 17, charged: 17, logoutTagged: true }),
+    op(7, { policyCost: 17, charged: 10 }), op(8, { mode: 'standard', policyCost: 4, charged: 5 }),
+    op(9, { charged: 17 }), op(10, { mode: 'standard', charged: 4 }),
+  ] }));
+  assert.deepEqual(counts(result, 'sync_charge_policy'), { conforming: 6, discrepant: 4, unknown: 0,
+    reasons: { charge_not_current_policy: 4 } });
+});
+
+test('invalid recorded prices or modes are malformed even when the charge matches a legacy price', () => {
+  const operations = [0, -1, 1.5, 121, NaN, Infinity, '10', null].map(policyCost => op(1, { policyCost }));
+  operations.push(op(2, { mode: 'unknown', policyCost: 10 }));
+  assert.deepEqual(counts(run(bundle({ operations })), 'sync_charge_policy'), {
+    conforming: 0, discrepant: operations.length, unknown: 0, reasons: { malformed_operation: operations.length },
+  });
+});
+
 test('replay: one stored operation and one charge row reconcile; a duplicated charge row or receipt row does not', () => {
   const ok = history({ coins: 0, energy: 100 }, [spend(10)]);
   const single = run(bundle({ wallet: ok.wallet, ledger: ok.rows, operations: [op(10)] }));
@@ -137,7 +157,7 @@ test('refund: capped refunds reconcile; orphan, excessive, delivered and missing
     { conforming: 0, discrepant: 0, unknown: 1, reasons: { ledger_history_trimmed: 1 } });
   assert.deepEqual(counts(run(missing, { ...context, ledgerMayExpire: true }), 'sync_refund_ledger').reasons, { ledger_history_trimmed: 1 });
 
-  // Charge policy: current costs only; zero-row and unpaid emergency logout batches charge nothing.
+  // Legacy prices apply to unmarked operations. Empty pushes and emergency logout batches charge nothing.
   const policy = run(bundle({ operations: [op(1, { mode: 'standard', charged: 5 }), op(2, { charged: 7 }), op(3, { rowIds: [], results: [], charged: 0 }),
     op(4, { rowIds: [], results: [], charged: 10 }), op(5, { charged: 0, logoutTagged: true }), op(6, { charged: 0 })] }));
   assert.deepEqual(counts(policy, 'sync_charge_policy'), { conforming: 3, discrepant: 3, unknown: 0,

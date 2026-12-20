@@ -31,8 +31,8 @@ export const WELCOME_NOTIFICATIONS: readonly WelcomeText[] = [
     type: 'atomic_energy',
     subject: 'Your welcome gift: 5 Atomic Coins',
     description:
-      'We added 5 Atomic Coins to your account. Open Atomic Energy and tap Convert coins to energy: each coin adds '
-      + '40 energy, enough for 8 automatic syncs. Or save up 10 coins to unlock Antimatter, with room for 40 notes.',
+      'We added 5 Atomic Coins to your account. Open Atomic Energy to check the current exchange rate '
+      + 'and compare the cost of expanding your note capacity.',
     priority: 'normal',
     action: 'Open Energy',
     actionUrl: '/energypage',

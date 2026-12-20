@@ -1,33 +1,80 @@
-const defaultDailyGrant = 20;
-const defaultEnergyCap = 120;
-export const stagingDailyGrantVariable = 'ATOMIC_STAGING_DAILY_ENERGY_GRANT';
+import { z } from 'zod';
 
-export function stagingDailyGrantProblem(env: NodeJS.ProcessEnv): string | null {
-  const value = env[stagingDailyGrantVariable];
-  if (value === undefined) return null;
+export const stagingDailyGrantVariable = 'ATOMIC_STAGING_DAILY_ENERGY_GRANT';
+export const stagingPolicyVariable = 'ATOMIC_STAGING_ECONOMY_POLICY';
+const amount = z.number().int().min(1).max(120);
+const interval = z.number().int().min(60_000).max(604_800_000).refine(ms => ms % 60_000 === 0);
+
+// Field order is also the canonical order of the existing policy fingerprint.
+export const economyConfiguration = z.object({
+  energy: z.object({
+    coinToEnergy: amount,
+    dailyGrant: amount,
+    syncStandardCost: amount,
+    syncInstantCost: amount,
+    defaultEnergyCap: amount,
+    standardSyncIntervalMs: interval,
+    dailyGrantWindowMs: interval,
+  }).strict().refine(e => e.syncStandardCost <= e.syncInstantCost &&
+    Math.max(e.dailyGrant, e.coinToEnergy, e.syncInstantCost) <= e.defaultEnergyCap),
+  tiers: z.array(z.object({
+    limit: z.number().int().min(1).max(1000),
+    name: z.string().min(1).max(32).regex(/^[A-Za-z0-9][A-Za-z0-9 -]*$/).refine(name => name === name.trim()),
+    costCoins: z.number().int().min(0).max(100_000),
+  }).strict()).min(2).max(12).refine(tiers =>
+    new Set(tiers.map(t => t.name.toLowerCase())).size === tiers.length &&
+    tiers.every((t, i) => i === 0 ? t.limit === 30 && t.costCoins === 0 :
+      t.limit > tiers[i - 1].limit && t.costCoins > 0)),
+}).strict();
+
+export type EconomyConfiguration = z.infer<typeof economyConfiguration>;
+export const defaults = economyConfiguration.parse({
+  energy: {
+    coinToEnergy: 40, dailyGrant: 20, syncStandardCost: 5, syncInstantCost: 10,
+    defaultEnergyCap: 120, standardSyncIntervalMs: 3_600_000, dailyGrantWindowMs: 86_400_000,
+  },
+  tiers: [
+    { limit: 30, name: 'Tachyon', costCoins: 0 },
+    { limit: 40, name: 'Antimatter', costCoins: 10 },
+    { limit: 50, name: 'Monopole', costCoins: 20 },
+    { limit: 100, name: 'Strangelet', costCoins: 30 },
+  ],
+});
+
+let cached: { source: string; value: EconomyConfiguration } | undefined;
+export function deployedEconomy(env: NodeJS.ProcessEnv = process.env): EconomyConfiguration {
+  const legacy = env[stagingDailyGrantVariable];
+  const source = env[stagingPolicyVariable];
+  if (legacy === undefined && source === undefined) return defaults;
   if (!/^atomic_notes_app_staging(?:_[a-z0-9]+)?$/.test(env.MONGODB_DB_NAME ?? '') ||
       env.GOOGLE_REDIRECT_URI !== 'https://atomic-notes-app-server-staging.vercel.app/api/auth/callback') {
-    return 'requires the dedicated staging database and callback';
+    throw new Error('requires the dedicated staging database and callback');
   }
-  if (!/^[1-9]\d{0,2}$/.test(value) || Number(value) > defaultEnergyCap) {
-    return 'must be a whole number from 1 through the default energy cap';
+  if (source === undefined) {
+    if (!legacy || !/^[1-9]\d{0,2}$/.test(legacy) || Number(legacy) > defaults.energy.defaultEnergyCap) {
+      throw new Error('must be a whole number from 1 through the default energy cap');
+    }
+    return { ...defaults, energy: { ...defaults.energy, dailyGrant: Number(legacy) } };
   }
-  return null;
+  if (legacy !== undefined) throw new Error('cannot combine grant and full policy overrides');
+  if (cached?.source === source) return cached.value;
+  try {
+    if (source.length > 4096) throw new Error();
+    const value = economyConfiguration.parse(JSON.parse(source));
+    cached = { source, value };
+    return value;
+  } catch {
+    throw new Error('invalid economy configuration');
+  }
 }
 
-/** Shared pricing constants; importing policy must not initialize MongoDB. */
+// Resolve lazily so tooling can import protocol modules without initializing a database.
 export const ENERGY = {
-  coinToEnergy: 40,
-  get dailyGrant() {
-    const problem = stagingDailyGrantProblem(process.env);
-    if (problem) throw new Error(`${stagingDailyGrantVariable} ${problem}`);
-    const value = process.env[stagingDailyGrantVariable];
-    return value === undefined ? defaultDailyGrant : Number(value);
-  },
-  syncStandardCost: 5,
-  syncInstantCost: 10,
-  defaultEnergyCap,
-  /** Standard sync once per interval by the Server clock; instant has no interval. */
-  standardSyncIntervalMs: 60 * 60 * 1000,
-  dailyGrantWindowMs: 24 * 60 * 60 * 1000,
-} as const;
+  get coinToEnergy() { return deployedEconomy().energy.coinToEnergy; },
+  get dailyGrant() { return deployedEconomy().energy.dailyGrant; },
+  get syncStandardCost() { return deployedEconomy().energy.syncStandardCost; },
+  get syncInstantCost() { return deployedEconomy().energy.syncInstantCost; },
+  get defaultEnergyCap() { return deployedEconomy().energy.defaultEnergyCap; },
+  get standardSyncIntervalMs() { return deployedEconomy().energy.standardSyncIntervalMs; },
+  get dailyGrantWindowMs() { return deployedEconomy().energy.dailyGrantWindowMs; },
+};

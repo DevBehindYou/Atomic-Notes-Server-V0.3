@@ -14,6 +14,8 @@ type QuotaRefusal = { limit: number; availableSlots: number };
 
 export type SyncOperation = {
   _id: string; userId: string; fingerprint: string; mode: 'standard' | 'instant'; rowIds: string[];
+  /** Admitted mode price before exemptions. Absent on pre-CT31 operations. */
+  policyCost?: number;
   charged: number; createdAt: Date; previousStandardAt: Date | null;
   status: 'pending' | 'complete'; results: SyncResult[]; refunded: number;
   quotaRefusal?: QuotaRefusal;
@@ -55,7 +57,7 @@ export async function recordSyncQuotaRefusal(db: Db, userId: string, requestId: 
   const operation: SyncOperation = {
     _id: operationId(userId, requestId), userId, mode: 'standard', fingerprint: fingerprintOf(rows, 'standard'),
     rowIds: rows.map(row => row.id), status: 'complete', createdAt: new Date(), previousStandardAt: null,
-    results: [], charged: 0, refunded: 0, quotaRefusal,
+    results: [], policyCost: ENERGY.syncStandardCost, charged: 0, refunded: 0, quotaRefusal,
   };
   await syncOperations(db).insertOne(operation, { writeConcern: { w: 'majority' } });
   return operation;
@@ -91,6 +93,7 @@ export async function openSync(db: Db, userId: string, requestId: string, rows: 
   if (rows.length === 0) {
     // Nothing to charge, so there is nothing to keep atomic with the operation record.
     const operation: SyncOperation = { _id: operationId(userId, requestId), userId, fingerprint, mode, rowIds: rows.map((row) => row.id),
+      policyCost: mode === 'instant' ? ENERGY.syncInstantCost : ENERGY.syncStandardCost,
       charged: 0, createdAt: now, previousStandardAt: wallet.lastStandardSyncAt, status: 'pending', results: [], refunded: 0 };
     await syncOperations(db).insertOne(operation);
     return operation;
@@ -98,7 +101,7 @@ export async function openSync(db: Db, userId: string, requestId: string, rows: 
   return withTransaction((session) => debitSyncInSession(db, userId, requestId, rows, mode, fingerprint, now, session));
 }
 
-/** Shared unchanged hourly policy, evaluated with the caller's wallet/time. */
+/** Shared standard interval evaluated with the caller's wallet/time. */
 export function assertSyncWindow(mode: 'standard' | 'instant', wallet: Pick<AtomicUserDoc, 'lastStandardSyncAt'>, now: Date) {
   if (mode === 'standard' && wallet.lastStandardSyncAt !== null) {
     const waitMs = wallet.lastStandardSyncAt.getTime() + ENERGY.standardSyncIntervalMs - now.getTime();
@@ -106,14 +109,16 @@ export function assertSyncWindow(mode: 'standard' | 'instant', wallet: Pick<Atom
   }
 }
 
-/** Existing paid debit/ledger/operation body in a caller-owned session. */
+/** Only logout has a price admitted before this transaction. */
 export async function debitSyncInSession(db: Db, userId: string, requestId: string, rows: { id: string }[],
-  mode: 'standard' | 'instant', fingerprint: string, now: Date, session: ClientSession): Promise<SyncOperation> {
+  mode: 'standard' | 'instant', fingerprint: string, now: Date, session: ClientSession,
+  admittedInstantCost?: number): Promise<SyncOperation> {
   const current = (await collections.atomicUsers(db).findOne({ _id: userId }, { session }))!;
-  const charged = mode === 'instant' ? ENERGY.syncInstantCost : ENERGY.syncStandardCost;
+  const charged = mode === 'instant' ? admittedInstantCost ?? ENERGY.syncInstantCost : ENERGY.syncStandardCost;
+  if (!Number.isSafeInteger(charged) || charged < 1 || charged > 120) throw new Error('invalid_sync_cost');
   if (current.energy < charged) throw new EnergyError('insufficient_energy');
   const operation: SyncOperation = { _id: operationId(userId, requestId), userId, fingerprint, mode, rowIds: rows.map((row) => row.id),
-    charged, createdAt: now, previousStandardAt: current.lastStandardSyncAt, status: 'pending', results: [], refunded: 0 };
+    policyCost: charged, charged, createdAt: now, previousStandardAt: current.lastStandardSyncAt, status: 'pending', results: [], refunded: 0 };
   await collections.atomicUsers(db).updateOne({ _id: userId }, {
     $inc: { energy: -charged }, ...(mode === 'standard' ? { $set: { lastStandardSyncAt: now } } : {}),
   }, { session });

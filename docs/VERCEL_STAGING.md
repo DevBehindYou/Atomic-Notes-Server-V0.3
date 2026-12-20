@@ -49,6 +49,7 @@ settings only; it is not a usable credential set and is never auto-loaded.
 | `ALLOWED_ORIGIN` | Optional comma-separated exact HTTPS browser origins. Leave unset for native-only tests; use only intended staging browser origins if needed. CORS does not authenticate native apps. |
 | `ATOMIC_LOGOUT_SYNC_ENABLED` | Optional `true` or `false`. Leave unset for the existing default behavior unless the accepted staging test plan specifically enables it. |
 | `COIN_EXPIRY_ACTIVATED_AT` | Leave unset for baseline staging. Activating coin-expiry policy is a separate, explicit acceptance decision. |
+| `ATOMIC_STAGING_ECONOMY_POLICY` | Optional full configuration JSON from Controller preview. Mutually exclusive with the grant-only variable. Requires the dedicated staging callback and database. |
 | `ATOMIC_STAGING_DAILY_ENERGY_GRANT` | Optional whole number from 1 to 120 for a daily-grant rehearsal. Requires the dedicated staging callback and database name. The default is 20. Record the policy schedule before deploying the override and restore the prior deployment and project configuration after the rehearsal. |
 
 `NODE_ENV`/`VERCEL_ENV` are platform-managed. `PORT` is local-development only.
@@ -139,3 +140,21 @@ App API authentication remains required. See
 If configuration or acceptance fails, stop use of this staging deployment and
 redeploy a known staging commit after correcting the issue. Do not fall back to
 production APIs/accounts or delete databases to make a test pass.
+
+## Energy and tier changes
+
+The Controller records intent. A reviewed deployment applies the validated configuration.
+Keep both overrides absent for the built-in defaults. Preview against the current version
+and record the Android and WebApp compatibility checks and rollback reference before
+applying. Check that conversion and upload costs fit the smallest existing wallet cap
+and that a new default cap also supports the rollback configuration. Test legacy clients
+before changing upload costs. A shorter grant interval changes how unclaimed elapsed
+time is counted. Rehearse with isolated fixtures first.
+
+The cap applies to new wallets only. Removing a tier leaves purchased capacity intact.
+An upgrade buys the next higher limit. Clients must refresh and reconfirm changed
+prices after a policy_version_changed response. Committed request IDs replay as before.
+Compare the deployed policy fingerprint with the preview before recording activation.
+For rollback, restore both the prior deployment and its override settings, check the
+prior fingerprint and document the observed result. Rollback does not reverse charges,
+reprice existing receipts or rewrite purchased capacity.
