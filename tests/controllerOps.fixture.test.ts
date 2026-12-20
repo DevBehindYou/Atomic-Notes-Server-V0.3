@@ -1102,6 +1102,117 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         delete process.env.CONTROLLER_ACCESS_KEYS;
       }
     });
+    await t.test('policy schedules validate, serialize, and record observed deployment and rollback', async () => {
+      const { policy } = await import('../src/lib/controllerPolicy');
+      const { changePolicySchedule, policyScheduleSchema, listPolicySchedule } =
+        await import('../src/lib/controllerPolicySchedule');
+      const { withTransaction } = await import('../src/db/mongo');
+      const { owner } = await import('../src/lib/operatorPolicy');
+      const active = policy();
+      const asOf = new Date();
+      const planned = new Date(asOf.getTime() + 600_000);
+      const after = new Date(planned.getTime() + 1000);
+      const rollbackAt = new Date(planned.getTime() + 3600_000);
+      const afterRollback = new Date(rollbackAt.getTime() + 1000);
+      const command = {
+        request_id: randomUUID(), revision: 0, active_version: active.version,
+        daily_grant: active.energy.dailyGrant + 1, app_evidence: 'a'.repeat(40), web_evidence: 'b'.repeat(40),
+        planned_at: planned.toISOString(),
+      };
+      const makeRequest = (body: object, key = process.env.ADMIN_API_KEY) => app.request('/admin/policy-schedule', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(key ? { 'x-admin-api-key': key } : {}) },
+        body: JSON.stringify(body),
+      });
+      async function send<T = { error: string; revision: number; plan_id: string }>(body: object, status = 200) {
+        const response = await makeRequest(body);
+        const result = await response.json();
+        assert.equal(response.status, status, JSON.stringify(result));
+        return result as T;
+      }
+      const initial = await send<Awaited<ReturnType<typeof listPolicySchedule>>>({ action: 'list' });
+      assert.equal(initial.revision, 0);
+      assert.deepEqual(initial.history, []);
+      assert.equal((await makeRequest({ action: 'list' }, '')).status, 401);
+      const key = randomUUID();
+      process.env.CONTROLLER_ACCESS_KEYS = JSON.stringify([{ id: 'policy-reader', role: 'read', key }]);
+      try {
+        assert.equal((await makeRequest({ action: 'list' }, key)).status, 403);
+      } finally {
+        delete process.env.CONTROLLER_ACCESS_KEYS;
+      }
+
+      const preview = { action: 'validate', daily_grant: command.daily_grant, active_version: command.active_version,
+        app_evidence: command.app_evidence, web_evidence: command.web_evidence };
+      await send({ ...preview, app_evidence: 'not-a-commit' }, 400);
+      await send({ ...preview, daily_grant: 1.5 }, 400);
+      assert.equal((await send({ ...preview, daily_grant: active.energy.defaultEnergyCap + 1 }, 409)).error, 'daily_grant_above_cap');
+      assert.equal((await send({ ...preview, daily_grant: active.energy.dailyGrant }, 409)).error, 'policy_unchanged');
+      assert.equal((await send({ ...preview, active_version: 'f'.repeat(16) }, 409)).error, 'policy_version_changed');
+      const { target } = await send<{ target: typeof active }>(preview);
+      assert.deepEqual(target, { ...active, version: target.version, energy: { ...active.energy, dailyGrant: command.daily_grant } });
+      assert.notEqual(target.version, active.version);
+      const schedule = { action: 'schedule', ...command };
+      await send({ ...schedule, expiryActivation: planned.toISOString() }, 400);
+      await send({ ...schedule, planned_at: '2026-12-22T00:00:00.000+01:00' }, 400);
+      assert.equal((await send({ ...schedule, planned_at: asOf.toISOString() }, 409)).error, 'policy_time_out_of_range');
+      assert.equal((await send({ ...schedule, planned_at: new Date(asOf.getTime() + 91 * 86400000).toISOString() }, 409)).error, 'policy_time_out_of_range');
+
+      const competing = { ...schedule, request_id: randomUUID() };
+      const attempts = await Promise.all([makeRequest(schedule), makeRequest(competing)]);
+      assert.deepEqual(attempts.map((res) => res.status).sort(), [200, 409]);
+      const accepted = attempts[0].ok ? schedule : competing;
+      const receipt = await (attempts[0].ok ? attempts[0] : attempts[1]).json() as { revision: number; plan_id: string };
+      const duplicate = await send(accepted);
+      assert.equal(receipt.revision, 1);
+      assert.deepEqual(duplicate, receipt);
+      assert.equal((await send({ ...accepted, daily_grant: command.daily_grant + 1 }, 409)).error, 'policy_schedule_changed');
+      assert.equal((await send({ ...competing, request_id: randomUUID(), revision: 1 }, 409)).error, 'policy_schedule_exists');
+      const pending = await send<Awaited<ReturnType<typeof listPolicySchedule>>>({ action: 'list' });
+      assert.equal(pending.pending?.status, 'scheduled');
+      assert.equal(pending.pending?.to.version, target.version);
+      assert.deepEqual(policy(), active);
+
+      const operation = { action: 'record_deployment', request_id: randomUUID(), revision: 1, active_version: target.version };
+      assert.equal((await send({ ...operation, active_version: active.version }, 409)).error, 'policy_deployment_unconfirmed');
+      function simulate(body: object, now: Date, deployment: typeof active) {
+        const input = policyScheduleSchema.parse(body);
+        assert.ok(input.action !== 'list' && input.action !== 'validate');
+        return withTransaction(session => changePolicySchedule(db, session, input, owner, now, deployment));
+      }
+      await assert.rejects(simulate(operation, asOf, target), /policy_deployment_unconfirmed/);
+      await assert.rejects(simulate({ ...operation, action: 'cancel' }, asOf, target), /policy_already_deployed/);
+      const unrelated = { ...target, version: 'f'.repeat(16) };
+      await assert.rejects(simulate({ ...operation, active_version: unrelated.version }, after, unrelated), /policy_deployment_unconfirmed/);
+      assert.equal((await simulate(operation, after, target)).revision, 2);
+      assert.equal((await send(operation)).revision, 2, 'lost response can be recovered after another deployment');
+      const rollback = {
+        action: 'schedule_rollback', request_id: randomUUID(), revision: 2,
+        active_version: target.version, planned_at: rollbackAt.toISOString(),
+      };
+      assert.equal((await send({ ...rollback, active_version: active.version }, 409)).error, 'policy_rollback_unavailable');
+      assert.equal((await simulate(rollback, after, target)).revision, 3);
+      const roll = await send<Awaited<ReturnType<typeof listPolicySchedule>>>({ action: 'list' });
+      assert.equal(roll.pending?.rollback_of, receipt.plan_id);
+      assert.deepEqual(roll.pending?.to, active);
+      assert.equal(roll.pending?.status, 'early');
+      const settled = { ...operation, request_id: randomUUID(), revision: 3, active_version: active.version };
+      assert.equal((await simulate(settled, afterRollback, active)).revision, 4);
+      const history = await send<Awaited<ReturnType<typeof listPolicySchedule>>>({ action: 'list' });
+      assert.equal(history.pending, null);
+      assert.deepEqual(history.history.map(row => row.action), ['record_deployment', 'schedule_rollback', 'record_deployment', 'schedule']);
+      assert.equal(history.history[0].plan.rollback_of, receipt.plan_id);
+      for (let revision = 4; revision < 12; revision += 2) {
+        await send({ ...schedule, request_id: randomUUID(), revision });
+        await send({ action: 'cancel', request_id: randomUUID(), revision: revision + 1, active_version: active.version });
+      }
+      const newer = await send<Awaited<ReturnType<typeof listPolicySchedule>>>({ action: 'list' });
+      assert.deepEqual(newer.history.map(row => row.revision), [12,11,10,9,8,7,6,5,4,3]);
+      const older = await send<Awaited<ReturnType<typeof listPolicySchedule>>>({ action: 'list', before: newer.next });
+      assert.deepEqual(older.history.map(row => row.revision), [2,1]);
+      assert.equal(older.next, null);
+      assert.deepEqual(policy(), active);
+    });
   } finally {
     if (owned) await db.dropDatabase();
     await closeDb();

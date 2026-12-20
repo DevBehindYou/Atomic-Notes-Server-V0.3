@@ -1,5 +1,6 @@
 import {draftSchema,manageDrafts} from '../lib/inboxCampaign.js';
 import { policy } from '../lib/controllerPolicy.js';
+import { changePolicySchedule, listPolicySchedule, policyScheduleSchema, validatePolicyProposal } from '../lib/controllerPolicySchedule.js';
 import {operator,capabilities,charge,budgets,dailyKey} from '../lib/operatorPolicy.js';
 import { legacyDateTimeSchema } from '../lib/legacyDateTime.js';
 import { appendLedger } from '../lib/ledger.js';
@@ -82,6 +83,22 @@ admin.post('/operator-audit', async (c) => {
       { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } }));
   } catch (error) {
     if ((error as { code?: number }).code === 11000) throw httpError('audit_policy_changed', 409);
+    throw error;
+  }
+});
+
+admin.post('/policy-schedule', async (c) => {
+  const actor = operator(c);
+  if (actor.role !== 'owner') return c.json({ error: 'operation_denied' }, 403);
+  const input = policyScheduleSchema.parse(await c.req.json());
+  if (input.action === 'validate') return c.json({ target: validatePolicyProposal(input) });
+  const db = await getDb();
+  if (input.action === 'list') return c.json(await listPolicySchedule(db, input.before));
+  try {
+    return c.json(await withTransaction(session => changePolicySchedule(db, session, input, actor),
+      { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } }));
+  } catch (error) {
+    if ((error as { code?: number }).code === 11000) throw httpError('policy_schedule_changed', 409);
     throw error;
   }
 });
