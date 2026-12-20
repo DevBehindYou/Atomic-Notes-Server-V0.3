@@ -986,6 +986,122 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         delete process.env.CONTROLLER_ACCESS_KEYS;
       }
     });
+    await t.test('operator history records policy observations, wallet limits, notice changes and session revocation', async () => {
+      const ownerKey = process.env.ADMIN_API_KEY!;
+      const financeKey = randomUUID();
+      const campaignKey = randomUUID();
+      const supportKey = randomUUID();
+      const priorActivation = process.env.COIN_EXPIRY_ACTIVATED_AT;
+      process.env.CONTROLLER_ACCESS_KEYS = JSON.stringify([
+        { id: 'audit_wallet', role: 'finance', key: financeKey, dailyCoins: 100 },
+        { id: 'audit_notice', role: 'campaign', key: campaignKey },
+        { id: 'audit_support', role: 'support', key: supportKey },
+      ]);
+      type Event = { id: string; actor: string; request_id: string; action: string; result: string; policy_version: string; facts: Record<string, unknown> };
+      const send = async (path: string, input: object | undefined, status = 200, key = ownerKey, method = 'POST') => {
+        const response = await app.request('/admin/' + path, {
+          method, headers: { 'content-type': 'application/json', 'x-admin-api-key': key },
+          body: input && JSON.stringify(input),
+        });
+        const data = await response.json();
+        assert.equal(response.status, status);
+        return data as { rows: Event[]; version: number; revision: number; active: { version: string };
+          recorded: unknown; error: string; issued: number; proof: string; revoked_before: number };
+      };
+      const audit = (input: object = {}, key = ownerKey, status = 200) =>
+        send('operator-audit', { action: 'list', ...input }, status, key);
+      try {
+        await audit({}, supportKey, 403);
+        await send('operator-audit', { action: 'policy_state' }, 403, financeKey);
+        const unauthenticated = await app.request('/admin/operator-audit', { method: 'POST', body: '{}' });
+        assert.equal(unauthenticated.status, 401);
+        const first = await send('operator-audit', { action: 'policy_state' });
+        const checkpoint = { action: 'record_policy', request_id: randomUUID(), version: first.active.version, previous_revision: first.revision };
+        await send('operator-audit', { ...checkpoint, version: '0000000000000000' }, 409);
+        await send('operator-audit', checkpoint, 403, campaignKey);
+        assert.equal((await send('operator-audit', checkpoint)).recorded, true);
+        assert.equal((await send('operator-audit', checkpoint)).revision, 1);
+        assert.equal((await send('operator-audit', { ...checkpoint, request_id: randomUUID(), previous_revision: 1 })).recorded, false);
+        process.env.COIN_EXPIRY_ACTIVATED_AT = '2021-03-01T00:00:00.000Z';
+        const changed = await send('operator-audit', { action: 'policy_state' });
+        assert.notEqual(changed.active.version, first.active.version);
+        const second = { ...checkpoint, request_id: randomUUID(), version: changed.active.version, previous_revision: changed.revision };
+        await send('operator-audit', { ...second, previous_revision: 0 }, 409);
+        assert.equal((await send('operator-audit', second)).revision, 2);
+        const policyRows = (await audit({ kind: 'policy' })).rows;
+        assert.deepEqual(policyRows.map(row => row.action), ['policy_change_recorded', 'policy_baseline_recorded']);
+        assert.equal((policyRows[0].facts.previous as {version:string}).version, first.active.version);
+        assert.equal((policyRows[0].facts.active as {version:string}).version, changed.active.version);
+        delete process.env.COIN_EXPIRY_ACTIVATED_AT;
+
+        const wallet = users[29]._id;
+        const adjust = { user_id: wallet, request_id: randomUUID(), coins_delta: 3, energy_delta: 300,
+          note: 'private-special@example.test' };
+        await send('energy', adjust);
+        await send('energy', adjust);
+        const walletEvent = (await audit({ kind: 'wallet', request_id: adjust.request_id })).rows;
+        assert.equal(walletEvent.length, 1);
+        assert.equal(walletEvent[0].result, 'limited');
+        assert.deepEqual(walletEvent[0].facts, {
+          requested_coins: 3, applied_coins: 3, requested_energy: 300, applied_energy: 120, wallet_existed: false,
+        });
+        assert.equal((await audit({request_id: adjust.request_id},financeKey)).rows.length,0);
+        const scoped = { ...adjust, request_id:randomUUID(), coins_delta:0,energy_delta:-1 };
+        await send('energy', scoped, 200, financeKey);
+        const mine = await audit({}, financeKey);
+        assert.equal(mine.rows.length,1);
+        assert.equal(mine.rows[0].request_id, scoped.request_id);
+        assert.equal(mine.rows[0].facts.applied_energy,-1);
+
+        const noticeId = randomUUID();
+        await send('notifications', { id:noticeId, type:'general', subject:'private subject marker',
+          description:'private body marker',target_user_id:wallet });
+        await send('notifications', { id:noticeId, status:'expired' }, 200, ownerKey, 'PATCH');
+        await send('notifications?id='+noticeId, undefined, 200, ownerKey, 'DELETE');
+        await send('notifications?id='+noticeId, undefined, 200, ownerKey, 'DELETE');
+        const draft = { id:randomUUID(), audience:{scope:'test',email:users[29].email}, type:'general', priority:'normal',
+          subject:'private title marker', description:'private body marker',dismissible:true,hours:24 };
+        const review=await send('campaigns',{action:'preview',draft},200,campaignKey);
+        const publish={action:'publish',draft,issued:review.issued,proof:review.proof};
+        await send('campaigns',publish,200,campaignKey);
+        await send('campaigns',publish,200,campaignKey);
+        const notices=(await audit({kind:'notification'})).rows.filter(row=>
+          row.facts.notice_id===noticeId||row.facts.notice_id===draft.id);
+        assert.equal(notices.length,4);
+        assert.ok(notices.some(row=>row.action==='notice_withdrawn'&&row.facts.previous_status==='active'));
+        const campaignEvents=(await audit({},campaignKey)).rows;
+        assert.deepEqual(campaignEvents.map(row=>row.action),['inbox_test_published']);
+
+        const at = Date.now();
+        process.env.COIN_EXPIRY_ACTIVATED_AT = 'malformed fixture';
+        await send('controller/session-epoch',{revoked_before:at});
+        await send('controller/session-epoch',{revoked_before:at-1});
+        delete process.env.COIN_EXPIRY_ACTIVATED_AT;
+        const sessions=(await audit({kind:'session'})).rows;
+        assert.equal(sessions.length,1);
+        assert.equal(sessions[0].facts.new_epoch,at);
+        assert.equal(sessions[0].policy_version,'unavailable');
+        assert.doesNotMatch(JSON.stringify([notices,walletEvent,policyRows,sessions]), /example\.test|private body marker|private subject marker|user_id|api_key|proof/);
+
+        const eventCollection = 'controller_operator_audit';
+        await db.command({ collMod: eventCollection, validator: { action: { $ne: 'wallet_adjusted' } } });
+        try {
+          const before = await wallets.findOne({ _id: wallet });
+          const txCount = await collections.energyLedger(db).countDocuments({ userId: wallet });
+          const request_id = randomUUID();
+          await send('energy', { ...scoped, request_id }, 500, financeKey);
+          assert.equal((await wallets.findOne({ _id: wallet }))?.energy, before?.energy);
+          assert.equal(await collections.energyLedger(db).countDocuments({ userId: wallet }), txCount);
+          assert.equal((await audit({ request_id })).rows.length, 0);
+        } finally {
+          await db.command({ collMod: eventCollection, validator: {} });
+        }
+      } finally {
+        if (priorActivation === undefined) delete process.env.COIN_EXPIRY_ACTIVATED_AT;
+        else process.env.COIN_EXPIRY_ACTIVATED_AT = priorActivation;
+        delete process.env.CONTROLLER_ACCESS_KEYS;
+      }
+    });
   } finally {
     if (owned) await db.dropDatabase();
     await closeDb();

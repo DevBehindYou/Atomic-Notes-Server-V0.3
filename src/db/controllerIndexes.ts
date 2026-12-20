@@ -24,3 +24,10 @@ export async function ensureControllerIndexes(db: Db) {
     },
   );
 }
+
+export async function ensureOperatorAuditIndexes(db: Db) {
+  const audit = db.collection('controller_operator_audit');
+  await audit.createIndex({ at: -1, _id: -1 }, { name: 'controller_operator_audit_recent' });
+  await audit.createIndex({ actor: 1, at: -1, _id: -1 }, { name: 'controller_operator_audit_actor' });
+  await audit.createIndex({ request_id: 1, at: -1, _id: -1 }, { name: 'controller_operator_audit_request' });
+}

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { Db } from 'mongodb';
 import { ensureBrowserIndex } from './browserStore.js';
-import { ensureControllerIndexes } from './controllerIndexes.js';
+import { ensureControllerIndexes, ensureOperatorAuditIndexes } from './controllerIndexes.js';
 import { ensureCoinAuditIndexes } from '../lib/controllerCoinAudit.js';
 import { refundCreditMetadataSchema } from '../lib/refundCredit.js';
 
@@ -366,4 +366,5 @@ export async function ensureIndexes(db: Db) {
   await collections.controllerLoginAttempts(db).createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
   await ensureControllerIndexes(db);
   await ensureCoinAuditIndexes(db);
+  await ensureOperatorAuditIndexes(db);
 }
