@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { ClientSession, Db } from 'mongodb';
 import { z } from 'zod';
 import { collections } from '../db/collections.js';
@@ -17,22 +17,30 @@ const create = z.strictObject({
   title: z.string().trim().min(1).max(80).regex(/^[^\p{Cc}\p{Cf}\u2028\u2029<>]+$/u),
   coins: z.number().int().min(1).max(100),
   starts_at: instant, ends_at: instant,
+  code_hashes: z.array(z.string().length(64).regex(/^[0-9a-f]+$/)).min(1).max(10)
+    .refine(hashes => new Set(hashes).size === hashes.length).transform(hashes => hashes.sort()).optional(),
   recipients: z.array(id).min(1).max(10).refine(ids => new Set(ids).size === ids.length).transform(ids => ids.sort()),
-}).refine(({ starts_at, ends_at }) => ends_at > starts_at && Date.parse(ends_at) - Date.parse(starts_at) <= 30 * day);
+}).refine(({ code_hashes, recipients }) => !code_hashes || code_hashes.length <= recipients.length)
+  .refine(({ starts_at, ends_at }) => ends_at > starts_at && Date.parse(ends_at) - Date.parse(starts_at) <= 30 * day);
 export const rewardCommand = z.union([create, z.strictObject({ action: z.literal('cancel'), reward_id: id }),
   z.strictObject({ action: z.literal('list'), before: id.optional() })]);
 const claim = z.strictObject({ reward_id: id });
 type Receipt = { reward_id: string; coins: number; claimed_at: string; receipt_id: string };
 type Campaign = {
   _id: string; command: z.output<typeof create>; createdAt: Date; createdBy: string;
-  cancelledAt?: Date; cancelledBy?: string; claims: { userId: string; receipt: Receipt }[];
+  // Coded offers leave command.recipients empty, so even a CT35 rollback cannot grant them without a code.
+  codeRecipients?: string[];
+  cancelledAt?: Date; cancelledBy?: string; claims: { userId: string; receipt: Receipt; codeHash?: string }[];
 };
 const campaigns = (db: Db) => db.collection<Campaign>('controller_rewards');
+// Permanent digest reservations prevent reusing even a spent, expired or cancelled code.
+const reservations = (db: Db) => db.collection<{ _id: string; campaignId: string }>('controller_reward_codes');
 const durable = { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } } as const;
 const paused = () => process.env.CONTROLLER_PAUSE_FINANCE === 'true';
 function summary(c: Campaign, now: string) {
   const { kind, title, coins, starts_at, ends_at, recipients } = c.command;
-  return { id: c._id, kind, title, coins, starts_at, ends_at, recipient_count: recipients.length,
+  return { id: c._id, kind, title, coins, starts_at, ends_at, recipient_count: (c.codeRecipients ?? recipients).length,
+    ...(c.command.code_hashes && { code_quota: c.command.code_hashes.length }),
     claimed_count: c.claims.length,
     status: c.cancelledAt ? 'cancelled' : now < starts_at ? 'scheduled' : now >= ends_at ? 'ended' : 'active' };
 }
@@ -63,15 +71,29 @@ export async function manageRewards(db: Db, actor: string, input: z.output<typeo
     if (await collections.users(db).countDocuments({ _id: { $in: input.recipients } }) !== input.recipients.length) {
       throw httpError('invalid_recipient', 409);
     }
+    const campaign: Campaign = {
+      _id: input.request_id, createdAt: now, createdBy: actor, claims: [],
+      command: input.code_hashes ? { ...input, recipients: [] } : input,
+      ...(input.code_hashes && { codeRecipients: input.recipients }),
+    };
     try {
-      await col.insertOne({ _id: input.request_id, command: input, createdAt: now, createdBy: actor, claims: [] },
-        { writeConcern: { w: 'majority' } });
+      if (input.code_hashes) {
+        const codes = input.code_hashes.map(_id => ({ _id, campaignId: campaign._id }));
+        await withTransaction(async session => {
+          await col.insertOne(campaign, { session });
+          await reservations(db).insertMany(codes, { session });
+        }, durable);
+      } else {
+        await col.insertOne(campaign, { writeConcern: { w: 'majority' } });
+      }
     } catch (error) {
       if ((error as { code?: number }).code !== 11000) throw error;
     }
   }
   const result = existing ?? await col.findOne({ _id: input.request_id });
-  if (!result || JSON.stringify(result.command) !== JSON.stringify(input)) throw httpError('reward_request_mismatch', 409);
+  if (!result) throw httpError('code_conflict', 409);
+  const original = result.codeRecipients ? { ...result.command, recipients: result.codeRecipients } : result.command;
+  if (JSON.stringify(original) !== JSON.stringify(input)) throw httpError('reward_request_mismatch', 409);
   return { reward: summary(result, as_of) };
 }
 
@@ -89,8 +111,13 @@ async function eligibleKinds(db: Db, userId: string, now: Date, session?: Client
   }
   return kinds;
 }
-function available(userId: string, now: string) {
-  return { 'command.recipients': userId, 'command.starts_at': { $lte: now }, 'command.ends_at': { $gt: now },
+function audience(userId: string, codeHash?: string) {
+  return codeHash
+    ? { codeRecipients: userId, 'command.code_hashes': codeHash }
+    : { 'command.recipients': userId, 'command.code_hashes': { $exists: false } };
+}
+function available(userId: string, now: string, codeHash?: string) {
+  return { ...audience(userId, codeHash), 'command.starts_at': { $lte: now }, 'command.ends_at': { $gt: now },
     cancelledAt: { $exists: false }, 'claims.userId': { $ne: userId } };
 }
 export async function listRewards(db: Db, userId: string) {
@@ -103,13 +130,31 @@ export async function listRewards(db: Db, userId: string) {
 }
 
 export async function claimReward(db: Db, userId: string, body: unknown) {
-  const { reward_id } = claim.parse(body);
+  return settle(db, userId, claim.parse(body));
+}
+
+// Accept just one canonical field. Never echo submitted bytes or a validation issue containing a code.
+export async function redeemReward(db: Db, userId: string, raw: string) {
+  const code = raw.length <= 256 &&
+    /^[ \t\r\n]*\{[ \t\r\n]*"code"[ \t\r\n]*:[ \t\r\n]*"([a-f0-9]{32})"[ \t\r\n]*\}[ \t\r\n]*$/.exec(raw)?.[1];
+  if (!code) return undefined;
+  return settle(db, userId, { codeHash: createHash('sha256').update(code).digest('hex') });
+}
+
+async function settle(db: Db, userId: string, request: { reward_id: string } | { codeHash: string }) {
+  const codeHash = 'codeHash' in request ? request.codeHash : undefined;
   return withTransaction(async session => {
     const col = campaigns(db);
-    const campaign = await col.findOne({ _id: reward_id, 'command.recipients': userId }, { session });
+    const reward_id = 'reward_id' in request ? request.reward_id :
+      (await reservations(db).findOne({ _id: request.codeHash }, { session }))?.campaignId;
+    if (!reward_id) throw httpError('reward_unavailable', 409);
+    const campaign = await col.findOne({ _id: reward_id, ...audience(userId, codeHash) }, { session });
     if (!campaign) throw httpError('reward_unavailable', 409);
     const prior = campaign.claims.find(c => c.userId === userId);
-    if (prior) return prior.receipt;
+    if (prior && prior.codeHash === codeHash) return prior.receipt;
+    if (prior || (codeHash && campaign.claims.some(c => c.codeHash === codeHash))) {
+      throw httpError('reward_unavailable', 409);
+    }
     if (paused()) return null;
     const { kind, coins, title } = campaign.command;
     const now = new Date();
@@ -117,8 +162,10 @@ export async function claimReward(db: Db, userId: string, body: unknown) {
     const receipt = { reward_id, coins, claimed_at: now.toISOString(), receipt_id: randomUUID() };
     // A cancellation or concurrent claim conflicts on this document. Retry the entire
     // transaction so the loser sees either a closed window or the original receipt.
-    const reserved = await col.updateOne({ _id: reward_id, ...available(userId, receipt.claimed_at) },
-      { $push: { claims: { userId, receipt } } }, { session });
+    const reserved = await col.updateOne({
+      _id: reward_id, ...available(userId, receipt.claimed_at, codeHash),
+      ...(codeHash && { 'claims.codeHash': { $ne: codeHash } }),
+    }, { $push: { claims: { userId, receipt, ...(codeHash && { codeHash }) } } }, { session });
     if (!reserved.modifiedCount) throw httpError('reward_unavailable', 409);
 
     const wallets = collections.atomicUsers(db);

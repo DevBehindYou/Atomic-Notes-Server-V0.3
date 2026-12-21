@@ -432,6 +432,7 @@ test('notes, rewards and logout require one signed expected owner and use the st
   const f = fixture();
   const token = await f.establishSession();
   for (const [path, method, body] of [['/notes/pull', 'GET', undefined], ['/notes/push', 'POST', emptyPush],
+    ['/rewards/redeem', 'POST', JSON.stringify({ code: 'c'.repeat(32) })],
     ['/rewards', 'GET', undefined], ['/rewards/claim', 'POST', JSON.stringify({ reward_id: randomUUID() })],
     ['/logout', 'POST', '']] as const) {
     for (const query of ['', '?owner=invalid', '?owner=' + owner + '&owner=' + owner]) {

@@ -739,6 +739,77 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
 
   const wallet = async (id: string) => (await collections.atomicUsers(db).findOne({ _id: id }))!;
   const json = async (response: Response) => await response.json() as any;
+  await t.test('CT36 code campaigns reserve digests atomically and redact them from every response', async () => {
+    const a = await user(), b = await user();
+    const manage = (data: object) => request('/admin/rewards', 'POST', data, undefined, 'test-admin-key');
+    const codes = Array.from({ length: 3 }, () => randomUUID().replaceAll('-', ''));
+    const hashes = codes.map(x => createHash('sha256').update(x).digest('hex'));
+    const offer = { action: 'create', request_id: randomUUID(), kind: 'promotion', title: 'Invitation', coins: 9,
+      starts_at: new Date(Date.now() - 60000).toISOString(), ends_at: new Date(Date.now() + 3600000).toISOString(),
+      recipients: [a.id, b.id], code_hashes: hashes.slice(0, 2) };
+    for (const code_hashes of [[], hashes, [''], [codes[0]], [hashes[0], hashes[0]], ['F'.repeat(64)], null]) {
+      assert.equal((await manage({ ...offer, code_hashes })).status, 400);
+    }
+    const created = await json(await manage(offer));
+    assert.equal(created.reward.code_quota, 2);
+    assert.deepEqual(await json(await manage({ ...offer, code_hashes: [...offer.code_hashes].reverse() })), created);
+    assert.equal((await manage({ ...offer, code_hashes: [hashes[0]] })).status, 409);
+    const retry = { ...offer, request_id: randomUUID(), code_hashes: [hashes[2], hashes[0]] };
+    assert.equal((await json(await manage(retry))).error, 'code_conflict');
+    // Both the second campaign and its previously unused digest rolled back.
+    assert.equal((await manage({ ...retry, code_hashes: [hashes[2]] })).status, 200);
+    const history = await json(await manage({ action: 'list' }));
+    for (const secret of [...codes, ...hashes]) assert.ok(!JSON.stringify([history, created]).includes(secret));
+    const stored = await db.collection<{ _id: string; command: typeof offer }>('controller_rewards')
+      .findOne({ _id: offer.request_id });
+    assert.deepEqual(stored?.command.recipients, [], 'pre-code clients cannot see coded offers');
+    assert.ok(!codes.some(c => JSON.stringify(stored).includes(c)));
+    const list = await request('/energy/rewards', 'GET', undefined, a.token);
+    assert.deepEqual(await json(list), { rewards: [] });
+    assert.equal((await request('/energy/rewards/claim', 'POST', { reward_id: offer.request_id }, a.token)).status, 409);
+    assert.equal((await request('/energy/rewards/redeem', 'POST', { code: codes[0] })).status, 401);
+    for (const body of [{ code: codes[0], coins: 100 }, { code: codes[0], owner: b.id }, { code: 123 },
+      { code: 'x'.repeat(32) }, { code: 'a'.repeat(31) }, { code: 'B'.repeat(32) }]) {
+      assert.equal((await request('/energy/rewards/redeem', 'POST', body, a.token)).status, 400);
+    }
+    const duplicate = await app.request('/api/energy/rewards/redeem', { method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + a.token },
+      body: '{"code":"' + codes[0] + '","code":"' + codes[1] + '"}' });
+    assert.equal(duplicate.status, 400);
+    const redeem = (token: string, code: string) => request('/energy/rewards/redeem', 'POST', { code }, token);
+    const denied = { error: 'reward_unavailable' };
+    assert.deepEqual(await json(await redeem(other.token, codes[0]!)), denied);
+    assert.deepEqual(await json(await redeem(a.token, '0'.repeat(32))), denied);
+    const wallets = collections.atomicUsers(db);
+    await wallets.updateOne({ _id: a.id }, { $set: { coins: Number.MAX_SAFE_INTEGER } });
+    assert.equal((await redeem(a.token, codes[0]!)).status, 409);
+    await wallets.updateOne({ _id: a.id }, { $set: { coins: 5 } });
+    const race = await Promise.all([redeem(a.token, codes[0]!), redeem(b.token, codes[0]!)]);
+    assert.deepEqual(race.map(r => r.status).sort(), [200, 409]);
+    const index = race.findIndex(r => r.status === 200);
+    const winner = index ? b : a, loser = index ? a : b;
+    const receipt = await json(race[index]!);
+    assert.equal(receipt.reward_id, offer.request_id);
+    assert.equal(receipt.coins, 9);
+    assert.deepEqual(Object.keys(receipt).sort(), ['claimed_at', 'coins', 'receipt_id', 'reward_id']);
+    assert.deepEqual(await json(await redeem(winner.token, codes[1]!)), denied);
+    assert.deepEqual(await json(await redeem(loser.token, codes[0]!)), denied);
+    assert.equal((await wallet(winner.id)).coins, 14);
+    assert.equal((await wallet(loser.id)).coins, 5);
+    process.env.CONTROLLER_PAUSE_FINANCE = 'true';
+    try {
+      assert.deepEqual(await json(await redeem(winner.token, codes[0]!)), receipt);
+      assert.equal((await redeem(loser.token, codes[1]!)).status, 403);
+      const cancel = await json(await manage({ action: 'cancel', reward_id: offer.request_id }));
+      assert.equal(cancel.reward.claimed_count, 1);
+      assert.equal(cancel.reward.status, 'cancelled');
+    } finally { delete process.env.CONTROLLER_PAUSE_FINANCE; }
+    assert.deepEqual(await json(await redeem(winner.token, codes[0]!)), receipt);
+    assert.deepEqual(await json(await redeem(loser.token, codes[1]!)), denied);
+    assert.equal((await json(await manage({ ...offer, request_id: randomUUID() }))).error, 'code_conflict');
+    assert.equal(await collections.energyLedger(db).countDocuments({ userId: winner.id, coinsDelta: 9 }), 1);
+  });
+
   await t.test('CT35 named offers pay once across races, cancellation, pause and lost responses', async () => {
     const a = await user(), b = await user();
     const manage = (data: object) => request('/admin/rewards', 'POST', data, undefined, 'test-admin-key');

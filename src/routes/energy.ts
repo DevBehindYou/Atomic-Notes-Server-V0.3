@@ -1,4 +1,4 @@
-import { claimReward, listRewards } from '../lib/rewards.js';
+import { claimReward, listRewards, redeemReward } from '../lib/rewards.js';
 import { legacyDateTimeSchema } from '../lib/legacyDateTime.js';
 import { policy } from '../lib/controllerPolicy.js';
 import { Hono } from 'hono';
@@ -26,6 +26,15 @@ energy.use('*', requireAuth);
 energy.get('/rewards', async c => c.json(await listRewards(await getDb(), c.get('userId') as string)));
 energy.post('/rewards/claim', async c => {
   const receipt = await claimReward(await getDb(), c.get('userId') as string, await c.req.json());
+  return receipt ? c.json(receipt) : c.json({ error: 'operation_denied' }, 403);
+});
+
+energy.post('/rewards/redeem', async c => {
+  if (new URL(c.req.url).search || !/^application\/json\s*(;|$)/i.test(c.req.header('content-type') ?? '')) {
+    return c.json({ error: 'invalid_request' }, 400);
+  }
+  const receipt = await redeemReward(await getDb(), c.get('userId') as string, await c.req.text());
+  if (receipt === undefined) return c.json({ error: 'invalid_request' }, 400);
   return receipt ? c.json(receipt) : c.json({ error: 'operation_denied' }, 403);
 });
 
