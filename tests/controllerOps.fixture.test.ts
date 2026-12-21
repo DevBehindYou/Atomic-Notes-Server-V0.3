@@ -195,6 +195,9 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
           type: 'maintenance',
           dismissible: false,
           hours: 24,
+          icon: 'status',
+          language: 'ar',
+          link: 'https://atomic-notes.devbehindyou.com/updates',
         };
         const review = await call('campaigns', { action: 'preview', draft });
         assert.equal(review.recipients.length, 2);
@@ -203,20 +206,34 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         await call('campaigns', { ...send, issued: Date.now() - 700000 }, 409);
         await call('campaigns', { ...send, draft: { ...draft, subject: 'changed' } }, 409);
         await call('campaigns', { ...send, draft: { ...draft, audience: { scope: 'all' } } }, 409);
+        for (const change of [{ icon: 'security' }, { language: 'ja' }, { link: 'https://atomic-notes.devbehindyou.com/' }]) {
+          await call('campaigns', { ...send, draft: { ...draft, ...change } }, 409);
+        }
+        for (const change of [
+          { icon: '<image>' }, { language: 'arbitrary' },
+          { button: { label: 'Open', url: draft.link } },
+        ]) {
+          await call('campaigns', { action: 'preview', draft: { ...draft, ...change } }, 400);
+        }
         for (const url of [
           'javascript:alert(1)',
           'https://example.test/',
           'https://atomic-notes.devbehindyou.com.evil.test/',
         ]) {
-          await call('campaigns', { action: 'preview', draft: { ...draft, button: { label: 'Open', url } } }, 400);
+          await call('campaigns', { action: 'preview', draft: { ...draft, link: url } }, 400);
+          const { link: _link, ...withoutLink } = draft;
+          await call('campaigns', { action: 'preview', draft: { ...withoutLink, button: { label: 'Open', url } } }, 400);
         }
         const results = await Promise.all([call('campaigns', send), call('campaigns', send)]);
         assert.deepEqual(results[0], results[1]);
         assert.equal(results[0].count, 2);
         await call('campaigns', { ...send, draft: { ...draft, subject: 'changed' } }, 409);
         assert.equal(await collections.notificationRecipients(db).countDocuments(), 2);
-        const { feedFor } = await import('../src/lib/notificationFeed');
-        assert.equal((await feedFor(db, a))[0].notification.dismissible, false);
+        const { feedFor, toFeedWire } = await import('../src/lib/notificationFeed');
+        const wire = toFeedWire((await feedFor(db, a))[0]);
+        assert.deepEqual([wire.dismissible, wire.icon, wire.language, wire.action_style, wire.action, wire.action_url],
+          [false, 'status', 'ar', 'link', 'فتح الرابط', draft.link]);
+        assert.doesNotMatch(JSON.stringify(wire), /recipients|proof|user_id|example\.test/);
         assert.equal((await feedFor(db, b)).length, 1);
         assert.equal((await feedFor(db, c)).length, 0);
         assert.equal((await feedFor(db, a, null, new Date(Date.now() + 86401000))).length, 0);
@@ -392,6 +409,9 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         priority: 'normal',
         subject: 'Draft',
         description: '',
+        language: 'hi',
+        icon: 'info',
+        button: { label: 'Open', url: 'https://atomic-notes.devbehindyou.com/' },
         hours: 24,
         dismissible: true,
       };
@@ -402,7 +422,7 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
       await call('drafts', save, 409);
       const changed = await call('drafts', { ...save, version: 1, content: { ...content, subject: 'Updated' } });
       assert.equal(changed.items.length, 1);
-      assert.equal((await call('drafts', { action: 'list' })).items[0].content.subject, 'Updated');
+      assert.deepEqual((await call('drafts', { action: 'list' })).items[0].content, { ...content, subject: 'Updated' });
       await call('drafts', { action: 'discard', id: content.id, version: 1 }, 409);
       assert.equal((await call('drafts', { action: 'discard', id: content.id, version: 2 })).items.length, 0);
     });
@@ -698,6 +718,9 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
           description: 'Synthetic',
           hours: 24,
           dismissible: true,
+          language: 'ja',
+          icon: 'update',
+          button: { label: '更新情報', url: 'https://atomic-notes.devbehindyou.com/updates' },
         };
         const preview = (change: object, status: number) =>
           call('campaigns', { action: 'preview', draft: { ...draft, ...change } }, status);
@@ -730,6 +753,8 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         const notice = await collections.notifications(db).findOne({ _id: draft.id });
         assert.equal(notice?.subject, '[Test] Check');
         assert.equal(notice?.targetAudience, 'campaign');
+        assert.deepEqual([notice?.language, notice?.icon, notice?.action, notice?.actionUrl, notice?.actionStyle],
+          ['ja', 'update', '更新情報', draft.button.url, undefined]);
         assert.equal(+notice!.expiresAt! - +notice!.createdAt, 86400000);
         const rows = await collections
           .notificationRecipients(db)
