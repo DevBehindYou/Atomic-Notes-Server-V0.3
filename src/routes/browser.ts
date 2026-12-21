@@ -1,4 +1,4 @@
-import { claimReward, listRewards } from '../lib/rewards.js';
+import { claimReward, listRewards, redeemReward } from '../lib/rewards.js';
 import { createHash, createHmac } from 'node:crypto';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { createMongoBrowserStore, randomBrowserCredential, type BrowserStore } from '../db/browserStore.js';
@@ -18,7 +18,7 @@ const BROWSER_PATH = '/api/browser';
 const JSON_MEDIA_TYPE = /^application\/json\s*(;|$)/i;
 const METHODS = new Map([
   ['/ready', 'GET'], ['/session', 'GET'], ['/login', 'POST'], ['/finish', 'GET'], ['/logout', 'POST'],
-  ['/rewards', 'GET'], ['/rewards/claim', 'POST'],
+  ['/rewards', 'GET'], ['/rewards/claim', 'POST'], ['/rewards/redeem', 'POST'],
   ['/notes/pull', 'GET'], ['/notes/push', 'POST'],
 ]);
 
@@ -105,7 +105,7 @@ export function createBrowserIntegration({
 
     // The gateway performs browser Origin/CSRF checks before signing. Its upstream request
     // carries only the signed credentials, body and query, plus the media type.
-    if (path === '/notes/push' || path === '/rewards/claim') {
+    if (path === '/notes/push' || path === '/rewards/claim' || path === '/rewards/redeem') {
       if (!JSON_MEDIA_TYPE.test(c.req.header('Content-Type') ?? '')) {
         return c.json({ error: 'unsupported_media_type' }, 415);
       }
@@ -190,6 +190,11 @@ export function createBrowserIntegration({
     c.json(await listRewards(await (notesDb ?? getDb)(), c.get('userId'))));
   route.post('/rewards/claim', requireOwner, rewardSession, async c => {
     const receipt = await claimReward(await (notesDb ?? getDb)(), c.get('userId'), await c.req.json());
+    return receipt ? c.json(receipt) : c.json({ error: 'operation_denied' }, 403);
+  });
+  route.post('/rewards/redeem', requireOwner, rewardSession, async c => {
+    const receipt = await redeemReward(await (notesDb ?? getDb)(), c.get('userId'), await c.req.text());
+    if (receipt === undefined) return c.json({ error: 'invalid_request' }, 400);
     return receipt ? c.json(receipt) : c.json({ error: 'operation_denied' }, 403);
   });
   route.use('/notes/*', requireOwner);
