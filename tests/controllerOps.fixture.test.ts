@@ -18,6 +18,7 @@ const { collections } = await import('../src/db/collections');
 const { ensureControllerIndexes } = await import('../src/db/controllerIndexes');
 const { default: admin } = await import('../src/routes/admin');
 const { registerErrorHandler } = await import('../src/middleware/errorHandler');
+const { energyUpgradeNoteLimit } = await import('../src/lib/energy');
 const app = new Hono();
 registerErrorHandler(app);
 app.route('/admin', admin);
@@ -47,6 +48,11 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
           coinsDelta: number;
           joined: number;
           credited: number;
+          granted: number;
+          deducted: number;
+          burned: number;
+          refunded: number;
+          event: string;
           restored: number;
           debited: number;
           converted: number;
@@ -84,6 +90,8 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
           unattributed: number; entries: number; opening: {coins: number; energy:number};
           closing:{coins: number; energy:number}; net:{coins: number; energy:number} };
         status: string;
+        upgrade_receipts: unknown;
+        monetary_purchases: string;
       };
       assert.equal(res.status, status, JSON.stringify(result).slice(0, 240));
       return result;
@@ -855,6 +863,70 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
       assert.equal((await call('insights',{user_id:owner,activity_kind:'daily_grant'})).rows.length,0);
       await call('insights',{user_id:a,activity_after:first.activity_after},409);
       assert.doesNotMatch(JSON.stringify([first,second]),/never expose|private_reason/);
+    });
+    await t.test('reports separate wallet activity and reconcile capacity debits against independently stored receipts', async () => {
+      const owner = users[24]._id;
+      const requestId = randomUUID();
+      const wallet = {
+        _id: owner, username: 'Receipt fixture', noteLimit: 30, coins: 1000, energy: 20, energyCap: 120,
+        createdAt: new Date(), lastDailyGrantAt: null, lastStandardSyncAt: null,
+      };
+      await wallets.insertOne(wallet);
+      const upgraded = await energyUpgradeNoteLimit(db, owner, 30, requestId);
+      const debit = wallet.coins - upgraded.coins;
+      const ledger = collections.energyLedger(db);
+      const receipts = collections.coinOperations(db);
+      const linked = await ledger.findOne({ userId: owner, kind: 'purchase' });
+      assert.ok(linked?.coinOperationId);
+      const reference = linked.coinOperationId;
+      const receipt = await receipts.findOne({ _id: reference });
+      assert.equal(receipt?.capacityDebit, debit);
+      const at = new Date('2021-06-15T12:00:00.000Z');
+      await ledger.updateOne({ _id: linked._id }, { $set: { createdAt: at } });
+      const base = { userId: owner, createdAt: at, resultingCoins: 10, resultingEnergy: 55, note: null };
+      const sample = (kind: typeof linked.kind, coinsDelta: number, energyDelta: number, reason?: string) => ({
+        ...base, _id: randomUUID(), kind, coinsDelta, energyDelta, ...(reason && { reason }),
+      });
+      const entries = [
+        sample('daily_grant', 0, 25), sample('admin_adjust', 3, 0), sample('admin_adjust', -2, 0),
+        sample('spend', 0, -7), sample('convert', -1, 5), sample('admin_adjust', -1, 0, 'coin_expired'),
+        sample('admin_adjust', 0, 3, 'sync_refund'), sample('admin_adjust', 6, 0, 'controller_reversal'),
+        { ...sample('admin_adjust', 0, 9), note: 'Refund: sync failed before any note succeeded' },
+        sample('purchase', -2, 0),
+      ];
+      await ledger.insertMany(entries);
+      const period = { from: '2021-06-15', through: '2021-06-15' };
+      const report = await call('insights', period);
+      const row = report.rows[0];
+      assert.deepEqual([row.granted, row.deducted, row.burned, row.refunded, row.restored, row.upgrades],
+        [3, 2, 7, 3, 6, debit + 2]);
+      assert.equal(report.monetary_purchases, 'unavailable');
+      assert.deepEqual(report.upgrade_receipts,
+        { status: 'checked', confirmed: 1, confirmed_coins: debit, missing: 1, discrepant: 0 });
+      assert.doesNotMatch(JSON.stringify(report), new RegExp(owner + '|' + requestId + '|Receipt fixture'));
+
+      const classed = await call('insights', { user_id: owner });
+      assert.deepEqual(new Set(classed.rows.map(entry => entry.event)),
+        new Set(['grant', 'deduction', 'burn', 'conversion', 'upgrade', 'expiry', 'refund', 'reversal', 'other']));
+      assert.equal((await call('insights', { user_id: owner, activity_event: 'refund' })).rows.length, 1);
+      await call('insights', { user_id: owner, activity_event: 'refund', activity_kind: 'admin_adjust' }, 400);
+
+      await receipts.updateOne({ _id: reference }, { $unset: { capacityDebit: '' } });
+      assert.deepEqual((await call('insights', period)).upgrade_receipts,
+        { status: 'checked', confirmed: 0, confirmed_coins: 0, missing: 2, discrepant: 0 });
+      await receipts.updateOne({ _id: reference }, { $set: { capacityDebit: debit + 1 } });
+      assert.deepEqual((await call('insights', period)).upgrade_receipts,
+        { status: 'checked', confirmed: 0, confirmed_coins: 0, missing: 1, discrepant: 1 });
+      await receipts.updateOne({ _id: reference }, { $set: { capacityDebit: debit } });
+      const duplicate = randomUUID();
+      await ledger.insertOne({ ...linked, _id: duplicate, createdAt: new Date('2021-06-16T12:00:00.000Z') });
+      assert.deepEqual((await call('insights', period)).upgrade_receipts,
+        { status: 'checked', confirmed: 0, confirmed_coins: 0, missing: 1, discrepant: 1 });
+      await ledger.deleteOne({ _id: duplicate });
+      const bulk = Array.from({ length: 499 }, () => sample('purchase', -1, 0));
+      await ledger.insertMany(bulk);
+      assert.deepEqual((await call('insights', period)).upgrade_receipts, { status: 'window_too_large', limit: 500 });
+      await ledger.deleteMany({ _id: { $in: bulk.map(r => r._id) } });
     });
     await t.test('period balance audit separates valid trails, differences and missing sequence rows', async () => {
       const ids = users.slice(26,30).map(u=>u._id);

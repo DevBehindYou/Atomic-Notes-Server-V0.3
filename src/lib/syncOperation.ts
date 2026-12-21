@@ -211,6 +211,7 @@ export async function finishSyncInSession(db: Db, operation: SyncOperation, sess
     }
     if (refunded > 0) {
       await appendLedger(db, session, { _id: randomUUID(), userId: current.userId, kind: 'admin_adjust',
+        reason: 'sync_refund',
         coinsDelta: 0, energyDelta: refunded, resultingCoins: wallet.coins, resultingEnergy: wallet.energy + refunded,
         note: 'Refund: sync failed before any note succeeded', createdAt: new Date() }, wallet);
     }
