@@ -7,7 +7,7 @@ import { directoryFilter, listUsers } from './adminDirectory.js';
 import { httpError } from './httpError.js';
 import { appendOperatorEvent, noticeFacts, noticeScope } from './controllerOperatorAudit.js';
 
-const link = z.enum([
+const destination = z.enum([
   'https://atomic-notes.devbehindyou.com/',
   'https://atomic-notes.devbehindyou.com/updates',
 ]);
@@ -27,7 +27,7 @@ const audience = z.discriminatedUnion('scope', [
     .strict(),
   z.object({ scope: z.literal('all') }).strict(),
 ]);
-const draft = z
+const draftFields = z
   .object({
     id: z.guid(),
     audience,
@@ -49,23 +49,30 @@ const draft = z
     priority: z.enum(['low', 'normal', 'high', 'critical']),
     subject: z.string().trim().min(1).max(100),
     description: z.string().trim().min(1).max(800),
+    icon: z.enum(['info', 'update', 'security', 'status', 'energy']).optional(),
+    language: z.enum(['en', 'hi', 'ar', 'ja']).optional(),
     dismissible: z.boolean(),
     starts_at: z.iso.datetime({ precision: 3 }).optional(),
     hours: z.union([z.literal(24), z.literal(72), z.literal(168), z.literal(720)]),
     button: z
-      .object({ label: z.string().trim().min(1).max(40), url: link })
+      .object({ label: z.string().trim().min(1).max(40), url: destination })
       .strict()
       .optional(),
+    link: destination.optional(),
   })
   .strict();
+const singleAction = (value: { link?: string; button?: object }) => !(value.link && value.button);
+const draft = draftFields.refine(singleAction, 'Use one destination style');
 // Save only content. Recipients and review proofs never enter the reusable draft.
-const content = draft
+const content = draftFields
   .omit({ audience: true })
   .extend({
     subject: z.string().trim().max(100),
     description: z.string().trim().max(800),
   })
-  .refine((v) => Boolean(v.subject || v.description), 'Add a title or message');
+  .refine((v) => Boolean(v.subject || v.description), 'Add a title or message')
+  .refine(singleAction, 'Use one destination style');
+const linkLabels = { en: 'Open link', hi: 'लिंक खोलें', ar: 'فتح الرابط', ja: 'リンクを開く' };
 const version = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 export const draftSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('list') }).strict(),
@@ -218,11 +225,13 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
             status: start ? 'scheduled' : 'active',
             ...(start && { startsAt: start }),
             dismissible: d.dismissible,
-            action: d.button?.label ?? null,
-            actionUrl: d.button?.url ?? null,
+            action: d.button?.label ?? (d.link ? linkLabels[d.language ?? 'en'] : null),
+            actionUrl: d.button?.url ?? d.link ?? null,
+            ...(d.link && { actionStyle: 'link' as const }),
+            ...(d.language && { language: d.language }),
             targetAudience: 'campaign',
             targetUserId: null,
-            icon: null,
+            icon: d.icon ?? null,
             minAppVersion: null,
             maxAppVersion: null,
             createdAt: start ?? now,

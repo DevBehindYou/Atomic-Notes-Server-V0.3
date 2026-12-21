@@ -337,6 +337,8 @@ function toWire(n: NotificationDoc) {
     action: n.action,
     action_url: n.actionUrl,
     icon: n.icon,
+    ...(n.actionStyle && { action_style: n.actionStyle }),
+    ...(n.language && { language: n.language }),
     target_audience: n.targetAudience,
     target_user_id: n.targetUserId,
     min_app_version: n.minAppVersion,
