@@ -1,3 +1,4 @@
+import { claimReward, listRewards } from '../lib/rewards.js';
 import { legacyDateTimeSchema } from '../lib/legacyDateTime.js';
 import { policy } from '../lib/controllerPolicy.js';
 import { Hono } from 'hono';
@@ -21,6 +22,12 @@ import { readHeldRefundEnergy } from '../lib/refundCredit.js';
 
 const energy = new Hono();
 energy.use('*', requireAuth);
+
+energy.get('/rewards', async c => c.json(await listRewards(await getDb(), c.get('userId') as string)));
+energy.post('/rewards/claim', async c => {
+  const receipt = await claimReward(await getDb(), c.get('userId') as string, await c.req.json());
+  return receipt ? c.json(receipt) : c.json({ error: 'operation_denied' }, 403);
+});
 
 function handleEnergyError(c: import('hono').Context, e: unknown) {
   if (e instanceof EnergyError) return c.json({ error: e.code }, 409);

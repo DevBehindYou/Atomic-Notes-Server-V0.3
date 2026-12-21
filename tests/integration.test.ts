@@ -739,6 +739,92 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
 
   const wallet = async (id: string) => (await collections.atomicUsers(db).findOne({ _id: id }))!;
   const json = async (response: Response) => await response.json() as any;
+  await t.test('CT35 named offers pay once across races, cancellation, pause and lost responses', async () => {
+    const a = await user(), b = await user();
+    const manage = (data: object) => request('/admin/rewards', 'POST', data, undefined, 'test-admin-key');
+    const offer = { action: 'create', request_id: randomUUID(), kind: 'welcome', title: 'Bonus', coins: 12,
+      starts_at: new Date(Date.now() - 60000).toISOString(), ends_at: new Date(Date.now() + 3600000).toISOString(),
+      recipients: [a.id, b.id] };
+    const key = { reward_id: offer.request_id };
+    const claim = (token: string, data: object = key) => request('/energy/rewards/claim', 'POST', data, token);
+    const list = async (token: string) => json(await request('/energy/rewards', 'GET', undefined, token));
+    assert.equal((await request('/admin/rewards', 'POST', offer)).status, 401);
+    assert.equal((await request('/energy/rewards')).status, 401);
+    for (const change of [{ coins: 0 }, { coins: 101 }, { coins: 1.5 }, { recipients: [] },
+      { recipients: [a.id, a.id] }, { recipients: Array.from({ length: 11 }, () => randomUUID()) },
+      { starts_at: offer.ends_at }, { ends_at: new Date(Date.now() + 31 * 86400000).toISOString() }, { all: true }]) {
+      assert.equal((await manage({ ...offer, ...change })).status, 400);
+    }
+    assert.equal((await manage({ ...offer, recipients: [randomUUID()] })).status, 409);
+    const created = await json(await manage(offer));
+    assert.equal(created.reward.status, 'active');
+    assert.deepEqual(await json(await manage({ ...offer, recipients: [b.id, a.id] })), created);
+    assert.equal((await manage({ ...offer, coins: 13 })).status, 409);
+    assert.deepEqual(await list(a.token), { rewards: [{ id: offer.request_id, kind: 'welcome', coins: 12,
+      title: 'Bonus', ends_at: offer.ends_at }] });
+    assert.deepEqual(await list(other.token), { rewards: [] });
+    assert.equal((await claim(other.token)).status, 409);
+    assert.equal((await claim(a.token, { ...key, coins: 20 })).status, 400);
+    const before = await collections.atomicUsers(db).findOne({ _id: a.id });
+    process.env.COIN_EXPIRY_ACTIVATED_AT = '2020-01-01T00:00:00.000Z';
+    try {
+      const responses = await Promise.all(Array.from({ length: 6 }, () => claim(a.token)));
+      const receipt = await json(responses[0]!);
+      assert.equal(receipt.coins, 12);
+      assert.equal(receipt.reward_id, offer.request_id);
+      for (const response of responses.slice(1)) assert.deepEqual(await json(response), receipt);
+      const wallet = await collections.atomicUsers(db).findOne({ _id: a.id });
+      assert.equal(wallet!.coins, before!.coins + 12);
+      assert.equal(await collections.coinLots(db).countDocuments({ userId: a.id, amount: 12 }), 1);
+      assert.equal(await collections.energyLedger(db).countDocuments({ userId: a.id, coinsDelta: 12 }), 1);
+      assert.deepEqual(await list(a.token), { rewards: [] });
+      process.env.CONTROLLER_PAUSE_FINANCE = 'true';
+      assert.equal((await manage({ ...offer, request_id: randomUUID() })).status, 403);
+      assert.equal((await claim(b.token)).status, 403);
+      const cancelled = await json(await manage({ action: 'cancel', ...key }));
+      assert.equal(cancelled.reward.claimed_count, 1);
+      assert.equal(cancelled.reward.status, 'cancelled');
+      assert.deepEqual(await json(await claim(a.token)), receipt);
+      delete process.env.CONTROLLER_PAUSE_FINANCE;
+      assert.deepEqual(await json(await manage(offer)), cancelled);
+      assert.equal((await claim(b.token)).status, 409);
+      assert.deepEqual(await json(await claim(a.token)), receipt);
+    } finally {
+      delete process.env.CONTROLLER_PAUSE_FINANCE;
+      delete process.env.COIN_EXPIRY_ACTIVATED_AT;
+    }
+  });
+
+  await t.test('CT35 time gates, account age, active notes, missing wallet and transaction rollback', async () => {
+    const a = await user(), at = Date.now();
+    const manage = (data: object) => request('/admin/rewards', 'POST', data, undefined, 'test-admin-key');
+    const make = async (kind: string, start = -60000) => {
+      const request_id = randomUUID();
+      assert.equal((await manage({ action: 'create', request_id, kind, title: 'Test', coins: 10, recipients: [a.id],
+        starts_at: new Date(at + start).toISOString(), ends_at: new Date(at + 3600000).toISOString() })).status, 200);
+      return () => request('/energy/rewards/claim', 'POST', { reward_id: request_id }, a.token);
+    };
+    assert.equal((await (await make('promotion', 36000))()).status, 409);
+    const retention = await make('retention'), welcome = await make('welcome'), milestone = await make('milestone');
+    assert.equal((await retention()).status, 409);
+    await collections.users(db).updateOne({ _id: a.id }, { $set: { createdAt: new Date(at - 31 * 86400000) } });
+    assert.equal((await welcome()).status, 409);
+    assert.equal((await retention()).status, 200);
+    const sample = Array.from({ length: 10 }, (_, i) => ({ _id: randomUUID(), userId: a.id, deleted: i === 9 }));
+    await db.collection<(typeof sample)[number]>('notes').insertMany(sample);
+    assert.equal((await milestone()).status, 409);
+    await collections.notes(db).updateOne({ userId: a.id, deleted: true }, { $set: { deleted: false } });
+    assert.equal((await milestone()).status, 200);
+    await collections.notes(db).deleteMany({ userId: a.id });
+    const compensation = await make('compensation');
+    const wallet = collections.atomicUsers(db);
+    await wallet.updateOne({ _id: a.id }, { $set: { coins: Number.MAX_SAFE_INTEGER } });
+    assert.equal((await compensation()).status, 409);
+    assert.equal((await json(await manage({ action: 'list' }))).rewards[0].claimed_count, 0);
+    await wallet.deleteOne({ _id: a.id });
+    assert.equal((await compensation()).status, 200);
+    assert.equal((await wallet.findOne({ _id: a.id }))!.coins, 15);
+  });
   const refundCount = (id: string) => collections.energyLedger(db).countDocuments({ userId: id, note: /^Refund/ });
 
   await t.test('R27 admin notification pages are bounded and keep equal-time rows', async () => {

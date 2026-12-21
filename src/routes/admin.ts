@@ -1,3 +1,4 @@
+import { manageRewards, rewardCommand } from '../lib/rewards.js';
 import {draftSchema,manageDrafts} from '../lib/inboxCampaign.js';
 import { policy } from '../lib/controllerPolicy.js';
 import { changePolicySchedule, listPolicySchedule, policyScheduleSchema, validatePolicyProposal } from '../lib/controllerPolicySchedule.js';
@@ -85,6 +86,13 @@ admin.post('/operator-audit', async (c) => {
     if ((error as { code?: number }).code === 11000) throw httpError('audit_policy_changed', 409);
     throw error;
   }
+});
+
+admin.post('/rewards', async c => {
+  const actor = operator(c);
+  if (actor.role !== 'owner') return c.json({ error: 'operation_denied' }, 403);
+  const result = await manageRewards(await getDb(), actor.id, rewardCommand.parse(await c.req.json()));
+  return result ? c.json(result) : c.json({ error: 'finance_paused' }, 403);
 });
 
 admin.post('/policy-schedule', async (c) => {

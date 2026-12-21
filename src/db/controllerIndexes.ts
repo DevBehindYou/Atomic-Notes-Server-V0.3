@@ -3,6 +3,8 @@ import type { Db } from 'mongodb';
 export const directoryCollation = { locale: 'en', strength: 2, normalization: true } as const;
 
 export async function ensureControllerIndexes(db: Db) {
+  await db.collection('controller_rewards').createIndex({ 'command.recipients': 1, 'command.ends_at': 1, _id: 1 });
+  await db.collection('controller_rewards').createIndex({ createdAt: -1, _id: -1 });
   await db.collection('users').createIndex(
     { email: 1 },
     {
