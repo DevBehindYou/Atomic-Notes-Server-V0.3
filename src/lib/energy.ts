@@ -263,11 +263,18 @@ export async function energyUpgradeNoteLimit(db: Db, userId: string, fromLimit: 
     if (!updated) throw new EnergyError('insufficient_coins');
 
     const allocations = await spendCoinLots(db, wallet, nextTier.costCoins, session);
-    await recordCoinOperation(db, updated, requestId, fingerprint, allocations, session, new Date(), nextTier.costCoins);
-    await writeLedger(db, session, {
+    const ledgerId = randomUUID();
+    const createdAt = new Date();
+    const evidenceId = requestId ?? ledgerId;
+    await recordCoinOperation(db, updated, evidenceId, fingerprint, allocations, session, createdAt,
+      { ledgerId, coinsDebited: nextTier.costCoins });
+    await appendLedger(db, session, {
+      _id: ledgerId,
+      createdAt,
       userId,
       kind: 'purchase',
-      ...(requestId ? { coinOperationId: coinOperationId(userId, requestId), lotIds: allocations.map((a) => a.lotId) } : {}),
+      coinOperationId: coinOperationId(userId, evidenceId),
+      lotIds: allocations.map((a) => a.lotId),
       coinsDelta: -nextTier.costCoins,
       energyDelta: 0,
       resultingCoins: updated.coins,

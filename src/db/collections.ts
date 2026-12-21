@@ -302,7 +302,7 @@ export type CoinAllocation = { lotId: string; amount: number };
 export type CoinOperationDoc = {
   _id: string; userId: string; requestId: string; fingerprint: string; createdAt: Date;
   allocations: CoinAllocation[]; result: AtomicUserDoc;
-  capacityDebit?: number;
+  capacity?: { ledgerId: string; coinsDebited: number };
 };
 
 // ---------------------------------------------------------------------------

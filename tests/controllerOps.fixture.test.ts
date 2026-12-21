@@ -880,9 +880,11 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
       assert.ok(linked?.coinOperationId);
       const reference = linked.coinOperationId;
       const receipt = await receipts.findOne({ _id: reference });
-      assert.equal(receipt?.capacityDebit, debit);
+      assert.deepEqual(receipt?.capacity, { ledgerId: linked._id, coinsDebited: debit });
+      assert.deepEqual(linked.createdAt, receipt.createdAt);
       const at = new Date('2021-06-15T12:00:00.000Z');
       await ledger.updateOne({ _id: linked._id }, { $set: { createdAt: at } });
+      await receipts.updateOne({ _id: reference }, { $set: { createdAt: at } });
       const base = { userId: owner, createdAt: at, resultingCoins: 10, resultingEnergy: 55, note: null };
       const sample = (kind: typeof linked.kind, coinsDelta: number, energyDelta: number, reason?: string) => ({
         ...base, _id: randomUUID(), kind, coinsDelta, energyDelta, ...(reason && { reason }),
@@ -892,6 +894,9 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         sample('spend', 0, -7), sample('convert', -1, 5), sample('admin_adjust', -1, 0, 'coin_expired'),
         sample('admin_adjust', 0, 3, 'sync_refund'), sample('admin_adjust', 6, 0, 'controller_reversal'),
         { ...sample('admin_adjust', 0, 9), note: 'Refund: sync failed before any note succeeded' },
+        sample('admin_adjust', 0, 4, 'operator_adjustment'),
+        sample('admin_adjust', 0, -4, 'operator_adjustment'),
+        sample('admin_adjust', -2, 4, 'operator_adjustment'),
         sample('purchase', -2, 0),
       ];
       await ledger.insertMany(entries);
@@ -907,22 +912,48 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
 
       const classed = await call('insights', { user_id: owner });
       assert.deepEqual(new Set(classed.rows.map(entry => entry.event)),
-        new Set(['grant', 'deduction', 'burn', 'conversion', 'upgrade', 'expiry', 'refund', 'reversal', 'other']));
+        new Set(['grant', 'deduction', 'burn', 'conversion', 'upgrade', 'expiry', 'refund', 'reversal', 'adjustment', 'other']));
       assert.equal((await call('insights', { user_id: owner, activity_event: 'refund' })).rows.length, 1);
+      assert.equal((await call('insights', { user_id: owner, activity_event: 'grant' })).rows.length, 3);
+      assert.equal((await call('insights', { user_id: owner, activity_event: 'deduction' })).rows.length, 2);
       await call('insights', { user_id: owner, activity_event: 'refund', activity_kind: 'admin_adjust' }, 400);
 
-      await receipts.updateOne({ _id: reference }, { $unset: { capacityDebit: '' } });
+      await receipts.updateOne({ _id: reference }, { $unset: { capacity: '' } });
       assert.deepEqual((await call('insights', period)).upgrade_receipts,
         { status: 'checked', confirmed: 0, confirmed_coins: 0, missing: 2, discrepant: 0 });
-      await receipts.updateOne({ _id: reference }, { $set: { capacityDebit: debit + 1 } });
+      await receipts.updateOne({ _id: reference }, { $set: { capacity: { ledgerId: linked._id, coinsDebited: debit + 1 } } });
       assert.deepEqual((await call('insights', period)).upgrade_receipts,
         { status: 'checked', confirmed: 0, confirmed_coins: 0, missing: 1, discrepant: 1 });
-      await receipts.updateOne({ _id: reference }, { $set: { capacityDebit: debit } });
+      await receipts.updateOne({ _id: reference }, { $set: { capacity: receipt.capacity, createdAt: linked.createdAt } });
+      assert.deepEqual((await call('insights', period)).upgrade_receipts,
+        { status: 'checked', confirmed: 0, confirmed_coins: 0, missing: 1, discrepant: 1 });
+      await receipts.updateOne({ _id: reference }, { $set: { createdAt: at } });
+      const missingLotId = randomUUID();
+      await receipts.updateOne({ _id: reference }, {
+        $set: { 'result.coinLotsVersion': 1, allocations: [{ lotId: missingLotId, amount: debit }] },
+      });
+      await ledger.updateOne({ _id: linked._id }, { $set: { lotIds: [missingLotId] } });
+      assert.deepEqual((await call('insights', period)).upgrade_receipts,
+        { status: 'checked', confirmed: 0, confirmed_coins: 0, missing: 1, discrepant: 1 });
+      await receipts.updateOne({ _id: reference }, { $unset: { 'result.coinLotsVersion': '' }, $set: { allocations: [] } });
+      await ledger.updateOne({ _id: linked._id }, { $set: { lotIds: [] } });
       const duplicate = randomUUID();
-      await ledger.insertOne({ ...linked, _id: duplicate, createdAt: new Date('2021-06-16T12:00:00.000Z') });
+      await ledger.insertOne({ ...linked, _id: duplicate, createdAt: at });
       assert.deepEqual((await call('insights', period)).upgrade_receipts,
-        { status: 'checked', confirmed: 0, confirmed_coins: 0, missing: 1, discrepant: 1 });
+        { status: 'checked', confirmed: 1, confirmed_coins: debit, missing: 1, discrepant: 1 });
       await ledger.deleteOne({ _id: duplicate });
+
+      // Legacy callers still retry via the previous limit, while successful
+      // writes carry server-generated evidence. An idempotent retry adds no row.
+      const legacyOwner = users[23]._id;
+      await wallets.insertOne({ ...wallet, _id: legacyOwner });
+      await energyUpgradeNoteLimit(db, legacyOwner, 30);
+      await energyUpgradeNoteLimit(db, legacyOwner, 30);
+      const legacyRows = await ledger.find({ userId: legacyOwner, kind: 'purchase' }).toArray();
+      assert.equal(legacyRows.length, 1);
+      assert.ok(legacyRows[0].coinOperationId);
+      const legacyReceipt = await receipts.findOne({ _id: legacyRows[0].coinOperationId });
+      assert.equal(legacyReceipt?.capacity?.ledgerId, legacyRows[0]._id);
       const bulk = Array.from({ length: 499 }, () => sample('purchase', -1, 0));
       await ledger.insertMany(bulk);
       assert.deepEqual((await call('insights', period)).upgrade_receipts, { status: 'window_too_large', limit: 500 });
