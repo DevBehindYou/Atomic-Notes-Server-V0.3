@@ -935,6 +935,9 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
       await ledger.updateOne({ _id: linked._id }, { $set: { lotIds: [missingLotId] } });
       assert.deepEqual((await call('insights', period)).upgrade_receipts,
         { status: 'checked', confirmed: 0, confirmed_coins: 0, missing: 1, discrepant: 1 });
+      const allocations = Array.from({ length: 201 }, () => ({ lotId: randomUUID(), amount: 1 }));
+      await receipts.updateOne({ _id: reference }, { $set: { allocations } });
+      assert.deepEqual((await call('insights', period)).upgrade_receipts, { status: 'allocation_limit' });
       await receipts.updateOne({ _id: reference }, { $unset: { 'result.coinLotsVersion': '' }, $set: { allocations: [] } });
       await ledger.updateOne({ _id: linked._id }, { $set: { lotIds: [] } });
       const duplicate = randomUUID();

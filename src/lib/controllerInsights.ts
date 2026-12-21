@@ -6,7 +6,7 @@ import { httpError } from './httpError.js';
 
 import { balanceReport } from './controllerBalanceReport.js';
 import {
-  ledgerEvent, ledgerEvents, reconcileUpgrades, upgradeEvidenceLimit, type Upgrade,
+  ledgerEvent, ledgerEvents, reconcileUpgrades, upgradeEvidenceLimit, upgradeLotLimit, type Upgrade,
 } from './controllerLedgerEvents.js';
 
 const period = z.union([
@@ -176,7 +176,8 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
                 { $limit: upgradeEvidenceLimit + 1 },
                 { $project: {
                   userId: 1, createdAt: 1, coinOperationId: 1, coinsDelta: 1,
-                  resultingCoins: 1, resultingEnergy: 1, note: 1, lotIds: 1,
+                  resultingCoins: 1, resultingEnergy: 1, note: 1,
+                  lotIds: { $cond: [{ $isArray: '$lotIds' }, { $slice: ['$lotIds', upgradeLotLimit + 1] }, '$lotIds'] },
                 } },
               ],
               movement: [

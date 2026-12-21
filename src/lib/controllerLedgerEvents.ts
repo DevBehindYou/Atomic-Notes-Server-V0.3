@@ -41,6 +41,8 @@ export const ledgerEvent = {
 };
 
 export const upgradeEvidenceLimit = 500;
+export const upgradeLotLimit = 200;
+const reportLotLimit = 5000;
 const isAmount = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v);
 export type Upgrade = Pick<EnergyLedgerDoc,
   '_id' | 'userId' | 'createdAt' | 'coinOperationId' | 'coinsDelta' | 'resultingCoins' | 'resultingEnergy' | 'note' | 'lotIds'>;
@@ -59,13 +61,21 @@ export async function reconcileUpgrades(db: Db, session: ClientSession, rows: Up
   const receipts = ids.length ? await collections.coinOperations(db).find({ _id: { $in: ids } }, {
     ...opts,
     projection: {
-      userId: 1, requestId: 1, fingerprint: 1, allocations: 1, capacity: 1, createdAt: 1,
+      userId: 1, requestId: 1, fingerprint: 1, capacity: 1, createdAt: 1,
+      allocations: { $slice: upgradeLotLimit + 1 },
       'result._id': 1, 'result.coins': 1, 'result.energy': 1, 'result.noteLimit': 1, 'result.coinLotsVersion': 1,
     },
   }).toArray() : [];
-  const lotIds = [...new Set(receipts.flatMap(r => r.capacity && Array.isArray(r.allocations)
-    ? r.allocations.flatMap(a => typeof a?.lotId === 'string' ? [a.lotId] : []) : []))];
-  const lots = lotIds.length ? await collections.coinLots(db).find({ _id: { $in: lotIds } }, {
+  const lotIds = new Set<string>();
+  for (const receipt of receipts) {
+    if (!receipt.capacity || !Array.isArray(receipt.allocations)) continue;
+    if (receipt.allocations.length > upgradeLotLimit) return { status: 'allocation_limit' as const };
+    for (const allocation of receipt.allocations) {
+      if (typeof allocation?.lotId === 'string') lotIds.add(allocation.lotId);
+    }
+    if (lotIds.size > reportLotLimit) return { status: 'allocation_limit' as const };
+  }
+  const lots = lotIds.size ? await collections.coinLots(db).find({ _id: { $in: [...lotIds] } }, {
     ...opts, projection: { userId: 1, amount: 1 },
   }).toArray() : [];
   const byId = new Map(receipts.map(r => [r._id, r]));
