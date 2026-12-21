@@ -428,10 +428,11 @@ test('expired state and handoff stay invalid before cleanup; provider failures a
   assert.equal((await f.app.request(f.signed('/finish' + finish.search, 'GET', { binding }))).status, 401);
 });
 
-test('notes and logout require one signed expected owner and use the stored owner for scope', async () => {
+test('notes, rewards and logout require one signed expected owner and use the stored owner for scope', async () => {
   const f = fixture();
   const token = await f.establishSession();
   for (const [path, method, body] of [['/notes/pull', 'GET', undefined], ['/notes/push', 'POST', emptyPush],
+    ['/rewards', 'GET', undefined], ['/rewards/claim', 'POST', JSON.stringify({ reward_id: randomUUID() })],
     ['/logout', 'POST', '']] as const) {
     for (const query of ['', '?owner=invalid', '?owner=' + owner + '&owner=' + owner]) {
       assert.equal((await f.app.request(f.signed(path + query, method, { token, body }))).status, 400);

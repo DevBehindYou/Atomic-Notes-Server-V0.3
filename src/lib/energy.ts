@@ -58,10 +58,15 @@ export class EnergyError extends Error {
 }
 
 async function getOrInitWallet(db: Db, userId: string): Promise<AtomicUserDoc> {
-  const col = collections.atomicUsers(db);
   const existing = await readCoinWallet(db, userId);
   if (existing) return existing;
 
+  await withTransaction(async session => { await initWalletInSession(db, userId, session); });
+  return (await readCoinWallet(db, userId))!;
+}
+
+export async function initWalletInSession(db: Db, userId: string, session: import('mongodb').ClientSession) {
+  const col = collections.atomicUsers(db);
   const fresh: AtomicUserDoc = {
     _id: userId,
     username: '',
@@ -80,23 +85,20 @@ async function getOrInitWallet(db: Db, userId: string): Promise<AtomicUserDoc> {
   // first-calls (e.g. energy_ensure racing a note sync on login) must not
   // throw a duplicate-key error — only whichever one actually inserts writes
   // the ledger entry.
-  await withTransaction(async (session) => {
-    const result = await col.updateOne({ _id: userId }, { $setOnInsert: fresh }, { upsert: true, session });
-    if (result.upsertedCount > 0) {
-      await prepareCoinWallet(db, fresh, session, new Date(), true);
-      await writeLedger(db, session, {
-        userId,
-        kind: 'admin_adjust',
-        coinsDelta: 5,
-        energyDelta: 0,
-        resultingCoins: 5,
-        resultingEnergy: 0,
-        note: 'Welcome gift: 5 Atomic Coins',
-      }, fresh);
-    }
-  });
-
-  return (await readCoinWallet(db, userId))!;
+  const result = await col.updateOne({ _id: userId }, { $setOnInsert: fresh }, { upsert: true, session });
+  if (result.upsertedCount > 0) {
+    await prepareCoinWallet(db, fresh, session, new Date(), true);
+    await writeLedger(db, session, {
+      userId,
+      kind: 'admin_adjust',
+      coinsDelta: 5,
+      energyDelta: 0,
+      resultingCoins: 5,
+      resultingEnergy: 0,
+      note: 'Welcome gift: 5 Atomic Coins',
+    }, fresh);
+  }
+  return (await col.findOne({ _id: userId }, { session }))!;
 }
 
 /** The wallet, created with its welcome gift if missing. One read when it already exists. */
