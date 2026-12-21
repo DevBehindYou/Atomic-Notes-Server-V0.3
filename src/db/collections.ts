@@ -105,10 +105,8 @@ export const atomicUserSchema = refundCreditMetadataSchema.safeExtend({
 export type AtomicUserDoc = z.infer<typeof atomicUserSchema>;
 
 // ---------------------------------------------------------------------------
-// energy_ledger — mirrors the real `energy_ledger` table exactly, including
-// the `kind` check-constraint values (read from EnergyTxKind in
-// energy_models.dart). There is no `refund` kind in the live schema — a
-// refund is logged as `spend` with a positive energyDelta; see lib/energy.ts.
+// Keep the original kind values for installed clients. Server-issued reason
+// metadata distinguishes sync refunds, expiries and reversals in reports.
 //
 //   Supabase column   -> Mongo field
 //   id                 -> _id
@@ -304,6 +302,7 @@ export type CoinAllocation = { lotId: string; amount: number };
 export type CoinOperationDoc = {
   _id: string; userId: string; requestId: string; fingerprint: string; createdAt: Date;
   allocations: CoinAllocation[]; result: AtomicUserDoc;
+  capacity?: { ledgerId: string; coinsDebited: number };
 };
 
 // ---------------------------------------------------------------------------

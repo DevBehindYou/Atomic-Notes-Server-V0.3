@@ -287,6 +287,7 @@ admin.post('/energy', async (c) => {
         ...(operationId ? { coinOperationId: operationId, lotIds: newCoins > curCoins && wallet.coinLotsVersion === 1 ? [operationId] : allocations.map((a) => a.lotId) } : {}),
         userId,
         kind: 'admin_adjust',
+        reason: 'operator_adjustment',
         coinsDelta: newCoins - curCoins,
         energyDelta: newEnergy - curEnergy,
         resultingCoins: newCoins,

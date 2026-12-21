@@ -1,10 +1,13 @@
-import type { Db, Filter } from 'mongodb';
+import type { Db, Document, Filter } from 'mongodb';
 import { z } from 'zod';
 import { collections, type EnergyLedgerDoc } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
 import { httpError } from './httpError.js';
 
 import { balanceReport } from './controllerBalanceReport.js';
+import {
+  ledgerEvent, ledgerEvents, reconcileUpgrades, upgradeEvidenceLimit, upgradeLotLimit, type Upgrade,
+} from './controllerLedgerEvents.js';
 
 const period = z.union([
   z.object({ days: z.union([z.literal(7), z.literal(30), z.literal(90)]) }).strict(),
@@ -22,9 +25,11 @@ export const insightSchema = z.union([
     .object({
       user_id: z.guid(),
       activity_kind: activityKinds.optional(),
+      activity_event: z.enum(ledgerEvents).optional(),
       activity_after: activityPosition.optional(),
     })
-    .strict(),
+    .strict()
+    .refine(q => !(q.activity_kind && q.activity_event)),
 ]);
 const day = 86400000;
 function interval(query: z.infer<typeof period>, now: Date) {
@@ -92,6 +97,7 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
         const predicate: Filter<EnergyLedgerDoc> = {
           userId: id,
           ...(query.activity_kind && { kind: query.activity_kind }),
+          ...(query.activity_event && { $expr: { $eq: [ledgerEvent, query.activity_event] } }),
         };
         if (after) {
           const at = new Date(after.at);
@@ -99,7 +105,7 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
         }
         const rows = await collections
           .energyLedger(db)
-          .find(predicate, {
+          .find<EnergyLedgerDoc & { event: (typeof ledgerEvents)[number] }>(predicate, {
             ...opts,
             projection: {
               _id: 1,
@@ -110,12 +116,14 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
               energyDelta: 1,
               resultingCoins: 1,
               resultingEnergy: 1,
+              event: ledgerEvent,
             },
           })
           .sort({ createdAt: -1, _id: -1 })
           .limit(21)
           .toArray();
         return {
+          event_filter: true,
           sessions,
           expiring_7: expiring?.amount ?? 0,
           next_expiry: expiring?.first ?? null,
@@ -124,8 +132,9 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
           sync: wallet?.lastStandardSyncAt ?? null,
           rows: rows
             .slice(0, 20)
-            .map(({ kind, reason, createdAt, coinsDelta, energyDelta, resultingCoins, resultingEnergy }) => ({
+            .map(({ kind, reason, event, createdAt, coinsDelta, energyDelta, resultingCoins, resultingEnergy }) => ({
               kind,
+              event,
               createdAt,
               coinsDelta,
               energyDelta,
@@ -152,41 +161,62 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
           $cond: [{ $and: [{ $eq: ['$kind', 'spend'] }, { $eq: ['$note', label] }] }, out('$energyDelta'), 0],
         },
       });
-      const movement = await collections
+      const classified = (event: (typeof ledgerEvents)[number], value: unknown) => ({
+        $sum: { $cond: [{ $eq: ['$event', event] }, value, 0] },
+      });
+      const evidence = await collections
         .energyLedger(db)
-        .aggregate(
+        .aggregate<{ movement: Document[]; upgrades: Upgrade[] }>(
           [
             { $match: range },
-            {
-              $group: {
-                _id: bucket,
-                events: { $sum: 1 },
-                credited: { $sum: { $max: [0, '$coinsDelta'] } },
-                debited: { $sum: out('$coinsDelta') },
-                converted: { $sum: { $cond: [{ $eq: ['$kind', 'convert'] }, out('$coinsDelta'), 0] } },
-                expired: { $sum: { $cond: [{ $eq: ['$reason', 'coin_expired'] }, out('$coinsDelta'), 0] } },
-                upgrades: { $sum: { $cond: [{ $eq: ['$kind', 'purchase'] }, out('$coinsDelta'), 0] } },
-                restored: {
-                  $sum: {
-                    $cond: [{ $eq: ['$reason', 'controller_reversal'] }, { $max: [0, '$coinsDelta'] }, 0],
+            { $set: { event: ledgerEvent } },
+            { $facet: {
+              upgrades: [
+                { $match: { event: 'upgrade', createdAt: { $gte: new Date(start), $lt: new Date(stop) } } },
+                { $limit: upgradeEvidenceLimit + 1 },
+                { $project: {
+                  userId: 1, createdAt: 1, coinOperationId: 1, coinsDelta: 1,
+                  resultingCoins: 1, resultingEnergy: 1, note: 1,
+                  lotIds: { $cond: [{ $isArray: '$lotIds' }, { $slice: ['$lotIds', upgradeLotLimit + 1] }, '$lotIds'] },
+                } },
+              ],
+              movement: [
+                {
+                  $group: {
+                    _id: bucket,
+                    events: { $sum: 1 },
+                    credited: { $sum: { $max: [0, '$coinsDelta'] } },
+                    granted: classified('grant', { $max: [0, '$coinsDelta'] }),
+                    deducted: classified('deduction', out('$coinsDelta')),
+                    burned: classified('burn', out('$energyDelta')),
+                    refunded: classified('refund', { $max: [0, '$energyDelta'] }),
+                    debited: { $sum: out('$coinsDelta') },
+                    converted: classified('conversion', out('$coinsDelta')),
+                    expired: classified('expiry', out('$coinsDelta')),
+                    upgrades: classified('upgrade', out('$coinsDelta')),
+                    restored: {
+                      $sum: {
+                        $cond: [{ $eq: ['$event', 'reversal'] }, { $max: [0, '$coinsDelta'] }, 0],
+                      },
+                    },
+                    reclaimed: {
+                      $sum: { $cond: [{ $eq: ['$event', 'reversal'] }, out('$coinsDelta'), 0] },
+                    },
+                    received: { $sum: { $max: [0, '$energyDelta'] } },
+                    spent: { $sum: out('$energyDelta') },
+                    daily: {
+                      $sum: { $cond: [{ $eq: ['$kind', 'daily_grant'] }, { $max: [0, '$energyDelta'] }, 0] },
+                    },
+                    instant: spend('Instant sync'),
+                    standard: spend('Standard sync'),
                   },
                 },
-                reclaimed: {
-                  $sum: { $cond: [{ $eq: ['$reason', 'controller_reversal'] }, out('$coinsDelta'), 0] },
-                },
-                received: { $sum: { $max: [0, '$energyDelta'] } },
-                spent: { $sum: out('$energyDelta') },
-                daily: {
-                  $sum: { $cond: [{ $eq: ['$kind', 'daily_grant'] }, { $max: [0, '$energyDelta'] }, 0] },
-                },
-                instant: spend('Instant sync'),
-                standard: spend('Standard sync'),
-              },
-            },
+              ],
+            } },
           ],
           opts,
         )
-        .toArray();
+        .next();
       const growth = await collections
         .users(db)
         .aggregate([{ $match: range }, { $group: { _id: bucket, joined: { $sum: 1 } } }], opts)
@@ -205,7 +235,7 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
       const archived = !!(await db
         .collection('ledger_history_archives')
         .findOne({}, { ...opts, projection: { _id: 1 } }));
-      const ledger = new Map(movement.map((r) => [r._id, r]));
+      const ledger = new Map((evidence?.movement ?? []).map((r) => [r._id, r]));
       const accounts = new Map(growth.map((r) => [r._id, r.joined]));
       const series = (offset: number) =>
         Array.from({ length: count }, (_, i) => {
@@ -219,6 +249,10 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
             reclaimed: entry?.reclaimed ?? 0,
             events: entry?.events ?? 0,
             credited: entry?.credited ?? 0,
+            granted: entry?.granted ?? 0,
+            deducted: entry?.deducted ?? 0,
+            burned: entry?.burned ?? 0,
+            refunded: entry?.refunded ?? 0,
             debited: entry?.debited ?? 0,
             converted: entry?.converted ?? 0,
             expired: entry?.expired ?? 0,
@@ -238,6 +272,8 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
         as_of: now,
         through: new Date(stop - 1),
         previous_through: new Date(priorStop - 1),
+        upgrade_receipts: await reconcileUpgrades(db, session, evidence?.upgrades ?? []),
+        monetary_purchases: 'unavailable',
       };
     },
     { readConcern: { level: 'snapshot' } },
