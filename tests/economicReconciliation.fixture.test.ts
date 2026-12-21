@@ -121,8 +121,8 @@ test('reconciliation counts replay, legacy, refund and expiry cases exactly and 
     const expiryNow = new Date(coinExpiry(new Date()).getTime() + 31 * DAY);
     const asOf = new Date(expiryNow.getTime() + DAY);
 
-    // B: welcome lot, linked conversion and its replay, linked admin credit, an unlinked purchase
-    // (energyUpgradeNoteLimit accepts no request id), then expiry of the remainder.
+    // B: welcome lot, linked conversion and its replay, linked admin credit,
+    // a simulated pre-CT37 upgrade lacking a receipt, then expiry of the remainder.
     const B = randomUUID();
     await energyEnsure(db, B);
     const convertB = randomUUID();
@@ -132,7 +132,11 @@ test('reconciliation counts replay, legacy, refund and expiry cases exactly and 
     assert.equal(await ledgerCount(B), beforeReplay, 'coin replay writes nothing');
     await admin({ user_id: B, request_id: randomUUID(), coins_delta: 10, energy_delta: 0 });
     await energyUpgradeNoteLimit(db, B, 30);
-    assert.equal(await db.collection('coin_operations').countDocuments({ userId: B }), 2, 'the purchase left no receipt');
+    const upgrade = await collections.energyLedger(db).findOne({ userId: B, kind: 'purchase' });
+    assert.ok(upgrade?.coinOperationId);
+    await collections.coinOperations(db).deleteOne({ _id: upgrade.coinOperationId });
+    await collections.energyLedger(db).updateOne({ _id: upgrade._id }, { $unset: { coinOperationId: '', lotIds: '' } });
+    assert.equal(await db.collection('coin_operations').countDocuments({ userId: B }), 2, 'historical fixture lacks a capacity receipt');
     await expireAt(B, expiryNow);
     assert.deepEqual([(await wallet(B)).coins, await ledgerCount(B)], [0, 5]);
 
