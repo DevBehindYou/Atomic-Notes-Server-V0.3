@@ -667,6 +667,9 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     }
     assert.equal((await adminRequest('PATCH', { id: publicId, action_url: 'https://example.test/outside' })).status, 400);
     assert.equal((await publicRows())[0].action_url, destination);
+    const legacyHome = 'https://atomic-notes.devbehindyou.com';
+    assert.equal((await adminRequest('PATCH', { id: publicId, action: 'Home', action_url: legacyHome })).status, 200);
+    assert.equal((await publicRows())[0].action_url, legacyHome);
     const native = await rows(await request('/notifications', 'GET', undefined, owner.token));
     assert.equal(native.find(n => n.id === privateId)?.action_url, '/energy');
     // Read compatibility for an old stored record. Keep the notice and redact its unapproved action.

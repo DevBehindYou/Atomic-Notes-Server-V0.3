@@ -5,6 +5,7 @@ export const CAMPAIGN_DESTINATIONS = [
 
 const COMMUNITY_DESTINATIONS: ReadonlySet<string> = new Set([
   ...CAMPAIGN_DESTINATIONS,
+  'https://atomic-notes.devbehindyou.com',
   'https://atomic-notes.devbehindyou.com/support',
   'https://atomic-notes-community.vercel.app/support-atomic-notes',
 ]);
