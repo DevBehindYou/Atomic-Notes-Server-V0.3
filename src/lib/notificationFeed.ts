@@ -130,13 +130,8 @@ export async function markNotification(
       userId, notificationId: id,
       readAt: { $ifNull: ['$readAt', now] },
       dismissedAt: { $ifNull: ['$dismissedAt', dismiss ? now : null] },
-      ...(open && {
-        openedAt: { $cond: [
-          { $eq: [{ $ifNull: ['$dismissedAt', null] }, null] },
-          { $ifNull: ['$openedAt', now] },
-          { $ifNull: ['$openedAt', '$$REMOVE'] },
-        ] },
-      }),
+      // A tap may reach the Server after a dismissal sent by the same account.
+      ...(open && { openedAt: { $ifNull: ['$openedAt', now] } }),
     },
   }];
   await states.updateOne(filter, update, { upsert: true }).catch(error => {

@@ -388,7 +388,13 @@ admin.get('/notifications', async (c) => {
     rows: rows.map((n) => {
       const wire = toWire(n);
       if (n.targetAudience !== 'campaign') {
-        return { ...wire, recipients: counts.recipients.get(n._id) ?? null, reads: counts.reads.get(n._id) ?? 0 };
+        const count = counts.legacy.get(n._id);
+        return {
+          ...wire,
+          recipients: counts.recipients.get(n._id) ?? null,
+          reads: count?.read ?? 0,
+          ...(n.requiresAcknowledgment && { acknowledgments: count?.acknowledged ?? 0 }),
+        };
       }
       const count = counts.campaigns.get(n._id);
       const accepted = count?.accepted ?? 0;

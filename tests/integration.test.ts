@@ -2333,10 +2333,12 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     const published = await publish(draft,review);
     assert.equal(published.status,200);
     assert.equal((await json(published)).expires_at,end.toISOString());
+    await collections.notifications(db).updateOne({ _id: draft.id }, { $set: { minAppVersion: '1.18.2' } });
     assert.equal((await post('acknowledge')).status,401);
     assert.equal((await post('acknowledge',outside.token)).status,404);
     assert.equal((await open()).status, 401);
     assert.equal((await open(outside.token)).status, 404);
+    assert.equal((await post('read?opened=1&app_version=1.17.0', second.token)).status, 404);
     assert.equal((await post('dismiss',reader.token)).status,409);
     assert.equal((await request('/notifications/read-all','POST',undefined,reader.token)).status,200);
     const seen = await row(reader.token);
@@ -2371,13 +2373,15 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     );
     assert.equal((await post('dismiss',reader.token)).status,200);
     assert.equal(await row(reader.token),undefined);
+    // Dismissal did not record an open. A separate, delayed tap is still recorded.
+    assert.deepEqual((await report()).in_app_reporting, { ...unreadOpen, opened: 1, read: 2, dismissed: 1 });
     assert.equal((await open(reader.token)).status, 200);
     // Only published members belong in reporting, even if an old unrelated row exists.
     await collections.notificationStates(db).insertOne({
       _id: outside.id + ':' + draft.id, userId: outside.id, notificationId: draft.id,
       readAt: new Date(), openedAt: new Date(), dismissedAt: null,
     });
-    const expectedReport = { ...unreadOpen, opened: 1, read: 2, dismissed: 1 };
+    const expectedReport = { ...unreadOpen, opened: 2, read: 2, dismissed: 1 };
     assert.deepEqual((await report()).in_app_reporting, expectedReport);
 
     const { feedFor } = await import('../src/lib/notificationFeed');
@@ -2390,7 +2394,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     assert.equal((await open(second.token)).status, 404);
     const state = await collections.notificationStates(db).findOne({_id:reader.id+':'+draft.id});
     assert.equal(state?.acknowledgedAt?.toISOString(),receipt);
-    assert.equal(state?.openedAt, undefined);
+    assert.ok(state?.openedAt instanceof Date);
     assert.equal(await collections.notificationRecipients(db).countDocuments({notificationId:draft.id}),2);
     const refreshed = await report();
     assert.deepEqual([refreshed.acknowledgments, refreshed.status], [1, 'resolved']);
