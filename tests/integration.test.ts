@@ -667,6 +667,9 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     }
     assert.equal((await adminRequest('PATCH', { id: publicId, action_url: 'https://example.test/outside' })).status, 400);
     assert.equal((await publicRows())[0].action_url, destination);
+    const support = 'https://atomic-notes.devbehindyou.com/support-atomic-notes';
+    assert.equal((await adminRequest('PATCH', { id: publicId, action: 'Support', action_url: support })).status, 200);
+    assert.equal((await publicRows())[0].action_url, support);
     const legacyHome = 'https://atomic-notes.devbehindyou.com';
     assert.equal((await adminRequest('PATCH', { id: publicId, action: 'Home', action_url: legacyHome })).status, 200);
     assert.equal((await publicRows())[0].action_url, legacyHome);
