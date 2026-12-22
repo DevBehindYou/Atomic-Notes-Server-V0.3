@@ -3,7 +3,7 @@ import type { Db } from 'mongodb';
 import { z } from 'zod';
 import { collections } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
-import { directoryFilter, listUsers } from './adminDirectory.js';
+import { directoryFilter, directorySchema, listUsers } from './adminDirectory.js';
 import { httpError } from './httpError.js';
 import { appendOperatorEvent, noticeFacts, noticeScope } from './controllerOperatorAudit.js';
 
@@ -13,6 +13,7 @@ const destination = z.enum([
 ]);
 const audience = z.discriminatedUnion('scope', [
   z.object({ scope: z.literal('test'), email: z.string().trim().max(254).email() }).strict(),
+  z.object({ scope: z.literal('direct'), user_id: z.guid() }).strict(),
   z.object({ scope: z.literal('selected'), ids: z.array(z.guid()).min(1).max(50) }).strict(),
   z
     .object({
@@ -23,6 +24,7 @@ const audience = z.discriminatedUnion('scope', [
         .trim()
         .max(254)
         .regex(/^[^\0]*$/),
+      search_by: directorySchema.shape.search_by,
     })
     .strict(),
   z.object({ scope: z.literal('all') }).strict(),
@@ -169,14 +171,14 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
         const start = d.starts_at ? new Date(d.starts_at) : undefined;
         if (start && (start.getTime() <= Date.now() || start.getTime() > issued + 90 * 86400000))
           throw httpError('invalid_schedule', 409);
-        const ids = a.scope === 'selected' ? [...new Set(a.ids)] : undefined;
+        const ids = a.scope === 'direct' ? [a.user_id] : a.scope === 'selected' ? [...new Set(a.ids)] : undefined;
         const page = await listUsers(
           db,
           session,
           {
-            limit: 100,
+            limit: a.scope === 'test' ? 100 : 50,
             ...(a.scope === 'test' && { q: a.email }),
-            ...(a.scope === 'filtered' ? { filter: a.filter, q: a.q } : {}),
+            ...(a.scope === 'filtered' && { filter: a.filter, q: a.q, search_by: a.search_by }),
           },
           ids,
         );
@@ -192,7 +194,17 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
         const proof = createHmac('sha256', process.env.ADMIN_API_KEY!)
           .update(JSON.stringify(['inbox-v2', actor, d, issued, recipients]))
           .digest('hex');
-        if (input.action === 'preview') return { recipients, issued, proof };
+        if (input.action === 'preview') {
+          const activeSessions = await collections.sessions(db).countDocuments({
+            userId: { $in: recipients.map(row => row.user_id) },
+            revoked: false,
+            expiresAt: { $gt: new Date(issued) },
+          }, { session, maxTimeMS: 5000 });
+          return {
+            recipients, issued, proof,
+            counts: { accounts: recipients.length, active_native_sessions: activeSessions, eligible_devices: null },
+          };
+        }
         if (input.proof !== proof) throw httpError('stale_review', 409);
         const now = new Date();
         if (start && start <= now) throw httpError('invalid_schedule', 409);
@@ -249,7 +261,7 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
         );
         await appendOperatorEvent(db, session, actor, {
           kind: 'notification', action: a.scope === 'test' ? 'inbox_test_published' : 'campaign_published',
-          scope: noticeScope(a.scope),
+          scope: noticeScope(a.scope, a.scope === 'direct'),
           facts: noticeFacts(d.id, null, start ? 'scheduled' : 'active', recipients.length),
         }, d.id, now);
         return saved(record);
