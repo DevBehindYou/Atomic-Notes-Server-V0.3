@@ -6,11 +6,9 @@ import { withTransaction } from '../db/mongo.js';
 import { directoryFilter, directorySchema, listUsers } from './adminDirectory.js';
 import { httpError } from './httpError.js';
 import { appendOperatorEvent, noticeFacts, noticeScope } from './controllerOperatorAudit.js';
+import { CAMPAIGN_DESTINATIONS } from './noticeDestination.js';
 
-const destination = z.enum([
-  'https://atomic-notes.devbehindyou.com/',
-  'https://atomic-notes.devbehindyou.com/updates',
-]);
+const destination = z.enum(CAMPAIGN_DESTINATIONS);
 const audience = z.discriminatedUnion('scope', [
   z.object({ scope: z.literal('test'), email: z.string().trim().max(254).email() }).strict(),
   z.object({ scope: z.literal('direct'), user_id: z.guid() }).strict(),

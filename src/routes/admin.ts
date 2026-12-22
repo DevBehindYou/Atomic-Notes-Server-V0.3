@@ -21,6 +21,7 @@ import { getEnvIssues } from '../lib/env.js';
 import { ENERGY, NOTE_LIMIT } from '../lib/energy.js';
 import { coinDetails, coinFingerprint, coinOperationId, creditCoinLot, prepareCoinWallet, readCoinWallet, recordCoinOperation, replayCoinOperation, requireCoinRequestId, spendCoinLots } from '../lib/coinLots.js';
 import { AUDIENCES, audienceUserIds } from '../lib/notificationFeed.js';
+import { validNoticeAction } from '../lib/noticeDestination.js';
 import { checkLogin, controllerSessionEpoch, recordLoginFailure, recordLoginSuccess, revokeControllerSessions } from '../lib/controllerLogin.js';
 
 import { campaign, campaignSchema } from '../lib/inboxCampaign.js';
@@ -428,10 +429,17 @@ const createNotificationSchema = z.object({
   max_app_version: z.string().nullable().optional(),
   expires_at: z.string().nullable().optional(),
   dismissible: z.boolean().optional(),
-});
+}).refine(
+  (notice) => Boolean(notice.target_audience || notice.target_user_id || notice.target_email),
+  'Choose an explicit announcement audience or recipient',
+);
 
 admin.post('/notifications', async (c) => {
   const body = createNotificationSchema.parse(await c.req.json());
+  const publicAnnouncement = body.target_audience === 'all' && !body.target_user_id && !body.target_email;
+  if (!validNoticeAction({ action: body.action, actionUrl: body.action_url }, !publicAnnouncement)) {
+    return c.json({ error: 'invalid_notification_action' }, 400);
+  }
   const actor = operator(c);
   const db = await getDb();
 
@@ -546,14 +554,22 @@ admin.patch('/notifications', async (c) => {
   const requestId = randomUUID();
   const result = await withTransaction(async (session) => {
     const notices = collections.notifications(db);
-    const before = await notices.findOneAndUpdate(
+    const before = await notices.findOne(
       { _id: body.id, ...(scoped?{targetAudience:'campaign'}:{}), ...(Object.keys(fields).some(k => k !== 'status') || fields.status === 'active'
         ? { targetAudience: { $ne: 'campaign' } } : {}) },
-      { $set: fields }, { returnDocument: 'before', session },
+      { session },
     );
     if (!before) return null;
     const after = { ...before, ...fields };
+    if ((before.targetUserId ?? null) !== (after.targetUserId ?? null)) {
+      throw httpError('notice_recipient_immutable', 409);
+    }
+    if ('action' in fields || 'actionUrl' in fields) {
+      const publicAnnouncement = after.targetAudience === 'all' && !after.targetUserId;
+      if (!validNoticeAction(after, !publicAnnouncement)) return { error: 'invalid_notification_action' } as const;
+    }
     if (before.targetAudience === 'campaign' && before.status === after.status) return after;
+    await notices.updateOne({ _id: body.id }, { $set: fields }, { session });
     await appendOperatorEvent(db, session, actor.id, {
       kind: 'notification', action: fields.status === 'resolved' || fields.status === 'expired' ? 'notice_withdrawn' : 'notice_updated',
       scope: noticeScope(after.targetAudience, Boolean(after.targetUserId)),
@@ -562,6 +578,7 @@ admin.patch('/notifications', async (c) => {
     return after;
   });
   if (!result) return c.json({ error: 'not_found' }, 404);
+  if ('error' in result) return c.json(result, 400);
   return c.json({ row: toWire(result) });
 });
 
