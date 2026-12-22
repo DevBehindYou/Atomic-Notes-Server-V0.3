@@ -1,5 +1,6 @@
 import type { Db } from 'mongodb';
 import { collections, type NotificationDoc, type NotificationStateDoc } from '../db/collections.js';
+import { noticeActionWire } from './noticeDestination.js';
 
 /** "Active" means the App was opened within this window: a daily energy grant or a sign-in counts. */
 export const ACTIVE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -163,8 +164,7 @@ export function toFeedWire({ notification: n, state }: FeedItem) {
     description: n.description,
     priority: n.priority,
     status: n.status === 'scheduled' ? 'active' : n.status,
-    action: n.action,
-    action_url: n.actionUrl,
+    ...noticeActionWire(n, true),
     icon: n.icon,
     ...(n.actionStyle && { action_style: n.actionStyle }),
     ...(n.language && { language: n.language }),

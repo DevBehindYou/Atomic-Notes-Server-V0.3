@@ -1,13 +1,14 @@
 import { Hono } from 'hono';
 import { getDb } from '../db/mongo.js';
 import { collections } from '../db/collections.js';
+import { noticeActionWire } from '../lib/noticeDestination.js';
 
 const publicRoute = new Hono();
 
 /**
  * Unauthenticated on purpose — this is public marketing-site content, the
- * same trust level as the rest of Community's static pages. Returns every
- * active, unexpired notification; Community's own pages already do their
+ * same trust level as the rest of Community's static pages. Only active,
+ * unexpired Community announcements belong here. Community's pages do their
  * own limit(3)/priority-sort in JS (see page.tsx / updates/page.tsx) — kept
  * there rather than duplicated here, so this endpoint stays one shape shared
  * by both callers.
@@ -29,8 +30,7 @@ publicRoute.get('/notifications/active', async (c) => {
       description: n.description,
       priority: n.priority,
       status: n.status,
-      action: n.action,
-      action_url: n.actionUrl,
+      ...noticeActionWire(n, false),
       icon: n.icon,
       target_audience: n.targetAudience,
       min_app_version: n.minAppVersion,

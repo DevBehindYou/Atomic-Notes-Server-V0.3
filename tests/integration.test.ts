@@ -638,13 +638,44 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     assert.equal((await request('/admin/notifications')).status, 401);
     const adminRequest = (method: string, body?: object, query = '') => request(`/admin/notifications${query}`, method, body, undefined, 'test-admin-key');
     const publicId = randomUUID();
-    for (const fields of [ { id: publicId }, { target_user_id: owner.id }, { target_audience: 'active' }, { expires_at: '2020-01-01T00:00:00Z' } ]) {
-      assert.equal((await adminRequest('POST', { type: 'info', subject: 'test', description: 'message', ...fields })).status, 200);
+    const privateId = randomUUID();
+    const notice = { type: 'info', subject: 'test', description: 'message' };
+    const destination = 'https://atomic-notes.devbehindyou.com/updates';
+    const publicNotice = { ...notice, target_audience: 'all' };
+    type NoticeRow = { id: string; action: string | null; action_url: string | null };
+    const rows = async (response: Response) => (await response.json() as { rows: NoticeRow[] }).rows;
+    const publicRows = async () => rows(await request('/public/notifications/active'));
+    assert.equal((await adminRequest('POST', notice)).status, 400, 'An audience is required');
+    for (const fields of [
+      { id: publicId, target_audience: 'all', action: 'Updates', action_url: destination },
+      { id: privateId, target_user_id: owner.id, subject: 'Private account notice', action: 'Open Energy', action_url: '/energy' },
+      { target_audience: 'active' },
+      { target_audience: 'all', expires_at: '2020-01-01T00:00:00Z' },
+    ]) {
+      assert.equal((await adminRequest('POST', { ...notice, ...fields })).status, 200);
     }
-    const visible = await (await request('/public/notifications/active')).json() as { rows: { id: string }[] };
-    assert.deepEqual(visible.rows.map((n: any) => n.id), [publicId]);
+    assert.deepEqual((await publicRows()).map(n => [n.id, n.action_url]), [[publicId, destination]]);
+    assert.equal((await adminRequest('PATCH', { id: privateId, target_user_id: null })).status, 409);
+    assert.equal(await collections.notifications(db).findOne({ _id: privateId }).then(n => n?.targetUserId), owner.id);
+    for (const action of [
+      { action: 'Outside', action_url: 'https://example.test/outside' },
+      { action: 'App-only', action_url: '/energy' },
+      { action: 'Missing destination' },
+      { action_url: destination },
+    ]) {
+      assert.equal((await adminRequest('POST', { ...publicNotice, ...action })).status, 400);
+    }
+    assert.equal((await adminRequest('PATCH', { id: publicId, action_url: 'https://example.test/outside' })).status, 400);
+    assert.equal((await publicRows())[0].action_url, destination);
+    const native = await rows(await request('/notifications', 'GET', undefined, owner.token));
+    assert.equal(native.find(n => n.id === privateId)?.action_url, '/energy');
+    // Read compatibility for an old stored record. Keep the notice and redact its unapproved action.
+    await collections.notifications(db).updateOne({ _id: publicId }, { $set: { actionUrl: 'https://example.test/legacy' } });
+    assert.deepEqual((await publicRows()).map(n => [n.id, n.action, n.action_url]), [[publicId, null, null]]);
+    const after = await rows(await request('/notifications', 'GET', undefined, owner.token));
+    assert.equal(after.find(n => n.id === publicId)?.action_url, null);
     assert.equal((await adminRequest('PATCH', { id: publicId, status: 'resolved' })).status, 200);
-    assert.deepEqual(((await (await request('/public/notifications/active')).json()) as { rows: unknown[] }).rows, []);
+    assert.deepEqual(await publicRows(), []);
     assert.equal((await adminRequest('DELETE', undefined, `?id=${publicId}`)).status, 200);
     assert.equal(await collections.notifications(db).findOne({ _id: publicId }), null);
   });
@@ -2130,7 +2161,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   await t.test('the App feed delivers what the Controller published, with per-user read and dismiss state', async () => {
     const DAY = 24 * 60 * 60 * 1000;
     const publish = async (fields: object) => {
-      const response = await request('/admin/notifications', 'POST', { type: 'general', subject: 'feed test', description: 'hello', ...fields }, undefined, 'test-admin-key');
+      const response = await request('/admin/notifications', 'POST', { type: 'general', subject: 'feed test', description: 'hello', target_audience: 'all', ...fields }, undefined, 'test-admin-key');
       assert.equal(response.status, 200, JSON.stringify(fields));
       const body = await json(response);
       return { id: body.row.id as string, size: body.audience_size as number };
