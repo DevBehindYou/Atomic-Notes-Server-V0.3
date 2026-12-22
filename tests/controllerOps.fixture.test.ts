@@ -67,6 +67,7 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         issued: number;
         proof: string;
         recipients: unknown[];
+        counts: { accounts: number; active_native_sessions: number; eligible_devices: null };
         sessions: number;
         expiring_7: number;
         previous: { credited: number; reclaimed: number }[];
@@ -250,6 +251,81 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
         assert.equal(await collections.notifications(db).countDocuments(), 1);
       },
     );
+    await t.test('counts accounts separately from sessions and binds direct and filtered audiences to their review', async () => {
+      const owner = users[15];
+      const other = users[16];
+      const accounts = collections.users(db);
+      const sessions = collections.sessions(db);
+      const notifications = collections.notifications(db);
+      const recipients = collections.notificationRecipients(db);
+      const originalEmail = owner.email;
+      const now = new Date();
+      const fixtures = [
+        { userId: owner._id, revoked: false, expiresAt: new Date(+now + 60_000) },
+        { userId: owner._id, revoked: false, expiresAt: new Date(+now + 60_000) },
+        { userId: owner._id, revoked: true, expiresAt: new Date(+now + 60_000) },
+        { userId: owner._id, revoked: false, expiresAt: new Date(+now - 60_000) },
+        { userId: other._id, revoked: false, expiresAt: new Date(+now + 60_000) },
+      ].map(session => ({ ...session, _id: randomUUID(), createdAt: now }));
+      const draft = (audience: object) => ({
+        id: randomUUID(), audience, subject: 'Audience fixture', description: 'Private notice',
+        type: 'general', priority: 'normal', dismissible: true, hours: 24,
+      });
+      const preview = (d: ReturnType<typeof draft>, status = 200) => call('campaigns', { action: 'preview', draft: d }, status);
+      const publish = (d: ReturnType<typeof draft>, r: Awaited<ReturnType<typeof preview>>, status = 200) =>
+        call('campaigns', { action: 'publish', draft: d, proof: r.proof, issued: r.issued }, status);
+      const direct = draft({ scope: 'direct', user_id: owner._id });
+      const extra = Array.from({ length: 21 }, (_, i) => ({
+        _id: randomUUID(), email: 'ct39-extra-' + i + '@example.test', displayName: null, createdAt: now, updatedAt: now,
+      }));
+      await sessions.insertMany(fixtures);
+      try {
+        const locked = await preview(direct);
+        assert.deepEqual(locked.recipients, [{ user_id: owner._id, email: originalEmail }]);
+        assert.deepEqual(locked.counts, { accounts: 1, active_native_sessions: 2, eligible_devices: null });
+        assert.doesNotMatch(JSON.stringify(locked), new RegExp(fixtures.map(row => row._id).join('|')));
+        const several = await preview(draft({ scope: 'selected', ids: [owner._id, other._id, owner._id] }));
+        assert.deepEqual(several.counts, { accounts: 2, active_native_sessions: 3, eligible_devices: null });
+        const unknown = await preview(draft({ scope: 'direct', user_id: randomUUID() }), 409);
+        assert.equal(unknown.error, 'unknown_recipient');
+        await preview(draft({ scope: 'direct', user_id: owner._id, ids: [other._id] }), 400);
+        await publish({ ...direct, audience: { scope: 'direct', user_id: other._id } }, locked, 409);
+
+        await accounts.updateOne({ _id: owner._id }, { $set: { email: 'changed@example.test' } });
+        await publish(direct, locked, 409);
+        const refreshed = await preview(direct);
+        assert.deepEqual(refreshed.recipients, [{ user_id: owner._id, email: 'changed@example.test' }]);
+        // Sign-in changes affect estimates only, never the reviewed recipient IDs.
+        await sessions.updateOne({ _id: fixtures[0]._id }, { $set: { revoked: true } });
+        const published = await publish(direct, refreshed);
+        assert.equal(published.count, 1);
+        assert.deepEqual((await recipients.find({notificationId: direct.id}).toArray()).map(row => row.userId), [owner._id]);
+        const { feedFor } = await import('../src/lib/notificationFeed');
+        assert.ok((await feedFor(db, owner._id)).some(row => row.notification._id === direct.id));
+        assert.ok(!(await feedFor(db, other._id)).some(row => row.notification._id === direct.id));
+
+        const email = await preview(draft({ scope: 'filtered', filter: 'wallet', q: 'SAMPLE0@EXAMPLE.TEST', search_by: 'email' }));
+        assert.deepEqual(email.recipients, [{ user_id: a, email: users[0].email }]);
+        const byId = await preview(draft({ scope: 'filtered', filter: 'all', q: b, search_by: 'id' }));
+        assert.deepEqual(byId.recipients, [{ user_id: b, email: users[1].email }]);
+        const username = await preview(draft({ scope: 'filtered', filter: 'wallet', q: 'operator2', search_by: 'username' }));
+        assert.deepEqual(username.recipients, [{ user_id: c, email: users[2].email }]);
+        const everyone = draft({ scope: 'all' });
+        await accounts.insertMany(extra.slice(0, 20));
+        const fifty = await preview(everyone);
+        assert.equal(fifty.counts.accounts, 50);
+        await accounts.insertOne(extra[20]);
+        assert.equal((await preview(everyone, 409)).error, 'limit_exceeded');
+        assert.equal((await publish(everyone, fifty, 409)).error, 'limit_exceeded');
+        assert.equal(await notifications.countDocuments({ _id: everyone.id }), 0);
+      } finally {
+        await recipients.deleteMany({ notificationId: direct.id });
+        await notifications.deleteOne({ _id: direct.id });
+        await sessions.deleteMany({ _id: { $in: fixtures.map(x => x._id) } });
+        await accounts.updateOne({ _id: owner._id }, { $set: { email: originalEmail } });
+        await accounts.deleteMany({ _id: { $in: extra.map(x => x._id) } });
+      }
+    });
     await t.test(
       'UTC analytics separate spend, daily energy and coin movement without account identifiers',
       async () => {
