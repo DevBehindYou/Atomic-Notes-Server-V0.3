@@ -682,7 +682,7 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
             role: string;
             used: number;
             policy: { version: string };
-            rows: { id: string }[];
+            rows: { id: string; in_app_reporting?: { queued: number; accepted: number; opened: number } }[];
           };
           assert.equal(resp.status, expected, role + ' ' + path + ' ' + data.error);
           return data;
@@ -740,6 +740,11 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
           delete process.env.CONTROLLER_PAUSE_PUBLISHING;
           await as('campaign', 'campaigns', publish);
           await as('campaign', 'campaigns', publish);
+          const queued = (await as('campaign', 'notifications')).rows.find(row => row.id === draft.id);
+          assert.deepEqual(queued?.in_app_reporting, {
+            queued: 1, accepted: 1, opened: 0, read: 0, dismissed: 0, acknowledged: null,
+            failed: null, provider_accepted: null,
+          });
           assert.equal(await reachableNotification(db, a, draft.id, new Date(start - 1)), null);
           assert.equal(await reachableNotification(db, b, draft.id, new Date(start)), null);
           const due = (await feedFor(db, a, null, new Date(start))).find((x) => x.notification._id === draft.id);
@@ -748,6 +753,9 @@ test('Controller directory and atomic coin operations', { timeout: 90000 }, asyn
           assert.equal(await reachableNotification(db, a, draft.id, new Date(start + 86400000)), null);
           await as('campaign', 'notifications', { id: draft.id, subject: 'overwrite' }, 403, 'PATCH');
           await as('campaign', 'notifications', { id: draft.id, status: 'expired' }, 200, 'PATCH');
+          const cancelled = (await as('campaign', 'notifications')).rows.find(row => row.id === draft.id);
+          assert.equal(cancelled?.in_app_reporting?.queued, 0);
+          assert.equal(cancelled?.in_app_reporting?.accepted, 1);
           assert.equal(await reachableNotification(db, a, draft.id, new Date(start)), null);
           assert.equal(
             (await db.collection('controller_campaign_limits').findOne({ _id: 'campaign' } as never))?.count,

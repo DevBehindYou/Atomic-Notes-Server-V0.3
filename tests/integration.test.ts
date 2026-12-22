@@ -2308,6 +2308,13 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
       adminCall('campaigns', 'POST', { action:'publish', draft:value, issued:review.issued, proof:review.proof });
     const path = '/notifications/' + draft.id;
     const post = (action: string, token?: string) => request(path + '/' + action, 'POST', undefined, token);
+    const open = (token?: string) => post('read?opened=1&app_version=1.18.2', token);
+    const report = async () => {
+      const response = await adminCall('notifications', 'GET');
+      assert.equal(response.status, 200);
+      const { rows } = await json(response);
+      return rows.find((r: { id: string }) => r.id === draft.id);
+    };
     const row = async (token: string, id = draft.id) => {
       const r = await request('/notifications', 'GET', undefined, token);
       assert.equal(r.status, 200);
@@ -2328,6 +2335,8 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     assert.equal((await json(published)).expires_at,end.toISOString());
     assert.equal((await post('acknowledge')).status,401);
     assert.equal((await post('acknowledge',outside.token)).status,404);
+    assert.equal((await open()).status, 401);
+    assert.equal((await open(outside.token)).status, 404);
     assert.equal((await post('dismiss',reader.token)).status,409);
     assert.equal((await request('/notifications/read-all','POST',undefined,reader.token)).status,200);
     const seen = await row(reader.token);
@@ -2343,12 +2352,33 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     assert.deepEqual([confirmed?.acknowledged_at,confirmed?.dismissible],[receipt,true]);
     assert.deepEqual((await row(second.token))?.acknowledged_at,null);
     assert.equal((await post('dismiss',second.token)).status,409);
-    const report = (await json(await adminCall('notifications','GET'))).rows as {
-      id:string;reads:number;acknowledgments:number;status:string
-    }[];
-    assert.deepEqual(report.filter(r=>r.id===draft.id).map(r=>[r.reads,r.acknowledgments]),[[1,1]]);
+    const unreadOpen = {
+      queued: 0, accepted: 2, opened: 0, read: 1, dismissed: 0, acknowledged: 1,
+      failed: null, provider_accepted: null,
+    };
+    const before = await report();
+    assert.deepEqual(before.in_app_reporting, unreadOpen);
+    assert.deepEqual([before.reads, before.acknowledgments], [1, 1]);
+    const otherSession = await createSession(db, second.id);
+    const opens = await Promise.all([open(second.token), open(otherSession)]);
+    assert.ok(opens.every(r => r.status === 200));
+    const secondState = await collections.notificationStates(db).findOne({ _id: second.id + ':' + draft.id });
+    assert.ok(secondState?.openedAt instanceof Date);
+    assert.equal((await open(otherSession)).status, 200);
+    assert.deepEqual(
+      (await collections.notificationStates(db).findOne({ _id: second.id + ':' + draft.id }))?.openedAt,
+      secondState.openedAt,
+    );
     assert.equal((await post('dismiss',reader.token)).status,200);
     assert.equal(await row(reader.token),undefined);
+    assert.equal((await open(reader.token)).status, 200);
+    // Only published members belong in reporting, even if an old unrelated row exists.
+    await collections.notificationStates(db).insertOne({
+      _id: outside.id + ':' + draft.id, userId: outside.id, notificationId: draft.id,
+      readAt: new Date(), openedAt: new Date(), dismissedAt: null,
+    });
+    const expectedReport = { ...unreadOpen, opened: 1, read: 2, dismissed: 1 };
+    assert.deepEqual((await report()).in_app_reporting, expectedReport);
 
     const { feedFor } = await import('../src/lib/notificationFeed');
     assert.ok((await feedFor(db,second.id,null,new Date(+end-1))).some(x=>x.notification._id===draft.id));
@@ -2357,11 +2387,14 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     assert.equal((await adminCall('notifications','PATCH',{id:draft.id,status:'resolved'})).status,200);
     assert.equal(await row(second.token),undefined);
     assert.equal((await post('acknowledge',second.token)).status,404);
+    assert.equal((await open(second.token)).status, 404);
     const state = await collections.notificationStates(db).findOne({_id:reader.id+':'+draft.id});
     assert.equal(state?.acknowledgedAt?.toISOString(),receipt);
+    assert.equal(state?.openedAt, undefined);
     assert.equal(await collections.notificationRecipients(db).countDocuments({notificationId:draft.id}),2);
-    const refreshed = (await json(await adminCall('notifications','GET'))).rows as typeof report;
-    assert.deepEqual(refreshed.filter(r=>r.id===draft.id).map(r=>[r.acknowledgments,r.status]),[[1,'resolved']]);
+    const refreshed = await report();
+    assert.deepEqual([refreshed.acknowledgments, refreshed.status], [1, 'resolved']);
+    assert.deepEqual(refreshed.in_app_reporting, expectedReport);
   });
 
   await t.test('failed republication cannot extend an existing notification audience', async () => {
