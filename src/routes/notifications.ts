@@ -2,7 +2,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { getDb } from '../db/mongo.js';
 import { requireAuth } from '../middleware/auth.js';
-import { feedFor, markNotification, reachableNotification, toFeedWire } from '../lib/notificationFeed.js';
+import { acknowledgeNotification, feedFor, markNotification, noticeDismissible, reachableNotification, toFeedWire, versionAllows } from '../lib/notificationFeed.js';
+import { collections } from '../db/collections.js';
 
 /**
  * The App's notification feed: what the Controller published to this user (Everyone, an Active/Inactive
@@ -38,6 +39,19 @@ notifications.post('/:id/read', async (c) => {
   return c.json({ ok: true });
 });
 
+notifications.post('/:id/acknowledge', async (c) => {
+  const id = idSchema.parse(c.req.param('id'));
+  const appVersion = appVersionSchema.parse(c.req.query('app_version') || undefined);
+  const db = await getDb();
+  const userId = c.get('userId') as string;
+  const now = new Date();
+  const notification = await reachableNotification(db, userId, id, now);
+  if (!notification || !versionAllows(notification, appVersion)) return c.json({ error: 'not_found' }, 404);
+  if (!notification.requiresAcknowledgment) return c.json({ error: 'acknowledgment_not_required' }, 409);
+  const time = await acknowledgeNotification(db, userId, id, now);
+  return c.json({ ok: true, acknowledged_at: time.toISOString() });
+});
+
 notifications.post('/:id/dismiss', async (c) => {
   const id = idSchema.parse(c.req.param('id'));
   const db = await getDb();
@@ -46,7 +60,10 @@ notifications.post('/:id/dismiss', async (c) => {
   if (!notification) return c.json({ error: 'not_found' }, 404);
   // Pinned by the Controller: the user cannot dismiss it. Visibility still
   // follows audience, version, expiry and the bounded feed selection.
-  if (!notification.dismissible) return c.json({ error: 'not_dismissible' }, 409);
+  if (notification.requiresAcknowledgment) {
+    const state = await collections.notificationStates(db).findOne({ _id: `${userId}:${id}` }, { projection: { acknowledgedAt: 1 } });
+    if (!noticeDismissible(notification, state)) return c.json({ error: 'acknowledgment_required' }, 409);
+  } else if (!noticeDismissible(notification)) return c.json({ error: 'not_dismissible' }, 409);
   await markNotification(db, userId, id, { dismiss: true });
   return c.json({ ok: true });
 });

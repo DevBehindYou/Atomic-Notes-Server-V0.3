@@ -266,6 +266,7 @@ export const notificationSchema = z.object({
   minAppVersion: z.string().nullable().default(null),
   maxAppVersion: z.string().nullable().default(null),
   dismissible: z.boolean().default(true),
+  requiresAcknowledgment: z.literal(true).optional(),
   createdAt: z.date(),
   expiresAt: z.date().nullable().default(null),
 });
@@ -278,6 +279,7 @@ export type NotificationStateDoc = {
   notificationId: string;
   readAt: Date | null;
   dismissedAt: Date | null;
+  acknowledgedAt?: Date;
 };
 
 /** A user an Active/Inactive notification was published to. `_id` is `${notificationId}:${userId}`. */

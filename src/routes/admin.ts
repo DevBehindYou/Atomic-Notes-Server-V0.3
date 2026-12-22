@@ -331,7 +331,8 @@ function toWire(n: NotificationDoc) {
     subject: n.subject,
     description: n.description,
     priority: n.priority,
-    status: n.expiresAt && n.expiresAt <= now ? 'expired' :
+    status: n.status === 'resolved' && n.targetAudience === 'campaign' ? 'resolved' :
+      n.expiresAt && n.expiresAt <= now ? 'expired' :
       n.status === 'scheduled' && n.startsAt && n.startsAt <= now ? 'active' : n.status,
     starts_at:n.startsAt?.toISOString()??null,
     action: n.action,
@@ -344,6 +345,7 @@ function toWire(n: NotificationDoc) {
     min_app_version: n.minAppVersion,
     max_app_version: n.maxAppVersion,
     dismissible: n.dismissible,
+    ...(n.requiresAcknowledgment && { requires_acknowledgment: true }),
     created_at: n.createdAt.toISOString(),
     expires_at: n.expiresAt ? n.expiresAt.toISOString() : null,
   };
@@ -351,15 +353,20 @@ function toWire(n: NotificationDoc) {
 
 /** How many users each notification was published to (Active/Inactive only) and how many have read it. */
 async function deliveryCounts(db: Awaited<ReturnType<typeof getDb>>, ids: string[]) {
-  const [recipients, reads] = await Promise.all([
+  const [recipients, states] = await Promise.all([
     collections.notificationRecipients(db).aggregate<{ _id: string; n: number }>([
       { $match: { notificationId: { $in: ids } } }, { $group: { _id: '$notificationId', n: { $sum: 1 } } },
     ]).toArray(),
-    collections.notificationStates(db).aggregate<{ _id: string; n: number }>([
-      { $match: { notificationId: { $in: ids }, readAt: { $ne: null } } }, { $group: { _id: '$notificationId', n: { $sum: 1 } } },
+    collections.notificationStates(db).aggregate<{ _id: string; reads: number; acknowledged: number }>([
+      { $match: { notificationId: { $in: ids } } },
+      { $group: {
+        _id: '$notificationId',
+        reads: { $sum: { $cond: [{ $ne: [{ $ifNull: ['$readAt', null] }, null] }, 1, 0] } },
+        acknowledged: { $sum: { $cond: [{ $eq: [{ $type: '$acknowledgedAt' }, 'date'] }, 1, 0] } },
+      } },
     ]).toArray(),
   ]);
-  return { recipients: new Map(recipients.map((r) => [r._id, r.n])), reads: new Map(reads.map((r) => [r._id, r.n])) };
+  return { recipients: new Map(recipients.map((r) => [r._id, r.n])), states: new Map(states.map((r) => [r._id, r])) };
 }
 
 admin.get('/notifications', async (c) => {
@@ -394,7 +401,12 @@ admin.get('/notifications', async (c) => {
     ? Buffer.from(JSON.stringify({ created_at: last.createdAt.toISOString(), id: last._id })).toString('base64url')
     : null;
   return c.json({
-    rows: rows.map((n) => ({ ...toWire(n), recipients: counts.recipients.get(n._id) ?? null, reads: counts.reads.get(n._id) ?? 0 })),
+    rows: rows.map((n) => ({
+      ...toWire(n),
+      recipients: counts.recipients.get(n._id) ?? null,
+      reads: counts.states.get(n._id)?.reads ?? 0,
+      ...(n.requiresAcknowledgment && { acknowledgments: counts.states.get(n._id)?.acknowledged ?? 0 }),
+    })),
     next_cursor: nextCursor,
   });
 });
@@ -541,6 +553,7 @@ admin.patch('/notifications', async (c) => {
     );
     if (!before) return null;
     const after = { ...before, ...fields };
+    if (before.targetAudience === 'campaign' && before.status === after.status) return after;
     await appendOperatorEvent(db, session, actor.id, {
       kind: 'notification', action: fields.status === 'resolved' || fields.status === 'expired' ? 'notice_withdrawn' : 'notice_updated',
       scope: noticeScope(after.targetAudience, Boolean(after.targetUserId)),
@@ -559,7 +572,10 @@ admin.delete('/notifications', async (c) => {
   const actor = operator(c);
   const requestId = randomUUID();
   await withTransaction(async (session) => {
-    const previous = await collections.notifications(db).findOneAndDelete({ _id: id }, { session });
+    const notices = collections.notifications(db);
+    const previous = await notices.findOne({ _id: id }, { session });
+    if (previous?.targetAudience === 'campaign') throw httpError('use_withdrawal', 409);
+    if (previous) await notices.deleteOne({ _id: id }, { session });
     // Its per-user state and recipient list mean nothing without it.
     await collections.notificationStates(db).deleteMany({ notificationId: id }, { session });
     await collections.notificationRecipients(db).deleteMany({ notificationId: id }, { session });

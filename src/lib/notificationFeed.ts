@@ -79,6 +79,10 @@ async function reachFilter(db: Db, userId: string, now: Date) {
 
 export type FeedItem = { notification: NotificationDoc; state: NotificationStateDoc | null };
 
+export function noticeDismissible(notice: NotificationDoc, state?: Pick<NotificationStateDoc, 'acknowledgedAt'> | null) {
+  return notice.requiresAcknowledgment ? state?.acknowledgedAt instanceof Date : notice.dismissible !== false;
+}
+
 /**
  * What [userId] sees: eligible pinned notices reserve slots before ordinary notices.
  * Each candidate group remains bounded; selected rows are returned newest first.
@@ -99,6 +103,10 @@ export async function feedFor(db: Db, userId: string, appVersion?: string | null
   const byId = new Map(states.map((s) => [s.notificationId, s]));
   return inRange
     .filter((n) => !byId.get(n._id)?.dismissedAt)
+    .sort((a, b) =>
+      Number(noticeDismissible(a, byId.get(a._id))) - Number(noticeDismissible(b, byId.get(b._id))) ||
+      b.createdAt.getTime() - a.createdAt.getTime(),
+    )
     .slice(0, FEED_LIMIT)
     .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
     .map((n) => ({ notification: n, state: byId.get(n._id) ?? null }));
@@ -125,6 +133,27 @@ export async function markNotification(db: Db, userId: string, id: string, { dis
   );
 }
 
+/** Record explicit acknowledgement once. An acknowledgement marks the notice read. */
+export async function acknowledgeNotification(db: Db, userId: string, id: string, now = new Date()) {
+  const states = collections.notificationStates(db);
+  const filter = { _id: `${userId}:${id}` };
+  const update = [{
+      $set: {
+        userId, notificationId: id,
+        readAt: { $ifNull: ['$readAt', now] },
+        dismissedAt: { $ifNull: ['$dismissedAt', null] },
+        acknowledgedAt: { $ifNull: ['$acknowledgedAt', now] },
+      },
+  }];
+  const write = (upsert: boolean) => states.findOneAndUpdate(filter, update, { upsert, returnDocument: 'after' });
+  const state = await write(true).catch(error => {
+    if (error?.code !== 11000) throw error;
+    return write(false);
+  });
+  if (!state?.acknowledgedAt) throw new Error('notification_acknowledgment_missing');
+  return state.acknowledgedAt;
+}
+
 /** The feed row the App reads (snake_case, like every other App payload). */
 export function toFeedWire({ notification: n, state }: FeedItem) {
   return {
@@ -139,7 +168,11 @@ export function toFeedWire({ notification: n, state }: FeedItem) {
     icon: n.icon,
     ...(n.actionStyle && { action_style: n.actionStyle }),
     ...(n.language && { language: n.language }),
-    dismissible: n.dismissible,
+    dismissible: noticeDismissible(n, state),
+    ...(n.requiresAcknowledgment && {
+      requires_acknowledgment: true,
+      acknowledged_at: state?.acknowledgedAt?.toISOString() ?? null,
+    }),
     created_at: (n.startsAt ?? n.createdAt).toISOString(),
     expires_at: n.expiresAt ? n.expiresAt.toISOString() : null,
     is_read: Boolean(state?.readAt),
