@@ -32,10 +32,14 @@ notifications.post('/read-all', async (c) => {
 
 notifications.post('/:id/read', async (c) => {
   const id = idSchema.parse(c.req.param('id'));
+  const open = c.req.query('opened') === '1';
+  const appVersion = open ? appVersionSchema.parse(c.req.query('app_version') || undefined) : undefined;
   const db = await getDb();
   const userId = c.get('userId') as string;
-  if (!(await reachableNotification(db, userId, id))) return c.json({ error: 'not_found' }, 404);
-  await markNotification(db, userId, id);
+  const now = new Date();
+  const notice = await reachableNotification(db, userId, id, now);
+  if (!notice || (open && !versionAllows(notice, appVersion))) return c.json({ error: 'not_found' }, 404);
+  await markNotification(db, userId, id, { open: open && notice.targetAudience === 'campaign', now });
   return c.json({ ok: true });
 });
 

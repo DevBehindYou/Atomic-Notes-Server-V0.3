@@ -22,6 +22,7 @@ import { ENERGY, NOTE_LIMIT } from '../lib/energy.js';
 import { coinDetails, coinFingerprint, coinOperationId, creditCoinLot, prepareCoinWallet, readCoinWallet, recordCoinOperation, replayCoinOperation, requireCoinRequestId, spendCoinLots } from '../lib/coinLots.js';
 import { AUDIENCES, audienceUserIds } from '../lib/notificationFeed.js';
 import { validNoticeAction } from '../lib/noticeDestination.js';
+import { deliveryCounts } from '../lib/notificationReport.js';
 import { checkLogin, controllerSessionEpoch, recordLoginFailure, recordLoginSuccess, revokeControllerSessions } from '../lib/controllerLogin.js';
 
 import { campaign, campaignSchema } from '../lib/inboxCampaign.js';
@@ -352,24 +353,6 @@ function toWire(n: NotificationDoc) {
   };
 }
 
-/** How many users each notification was published to (Active/Inactive only) and how many have read it. */
-async function deliveryCounts(db: Awaited<ReturnType<typeof getDb>>, ids: string[]) {
-  const [recipients, states] = await Promise.all([
-    collections.notificationRecipients(db).aggregate<{ _id: string; n: number }>([
-      { $match: { notificationId: { $in: ids } } }, { $group: { _id: '$notificationId', n: { $sum: 1 } } },
-    ]).toArray(),
-    collections.notificationStates(db).aggregate<{ _id: string; reads: number; acknowledged: number }>([
-      { $match: { notificationId: { $in: ids } } },
-      { $group: {
-        _id: '$notificationId',
-        reads: { $sum: { $cond: [{ $ne: [{ $ifNull: ['$readAt', null] }, null] }, 1, 0] } },
-        acknowledged: { $sum: { $cond: [{ $eq: [{ $type: '$acknowledgedAt' }, 'date'] }, 1, 0] } },
-      } },
-    ]).toArray(),
-  ]);
-  return { recipients: new Map(recipients.map((r) => [r._id, r.n])), states: new Map(states.map((r) => [r._id, r])) };
-}
-
 admin.get('/notifications', async (c) => {
   const limit = z.string().regex(/^(?:[1-9]|[1-4][0-9]|50)$/)
     .transform(Number).safeParse(c.req.query('limit') ?? '50');
@@ -396,18 +379,43 @@ admin.get('/notifications', async (c) => {
   const candidates = await collections.notifications(db).find({...filter,...(operator(c).role==='campaign'&&{targetAudience:'campaign'})})
     .sort({ createdAt: -1, _id: -1 }).limit(limit.data + 1).toArray();
   const rows = candidates.slice(0, limit.data);
-  const counts = await deliveryCounts(db, rows.map((n) => n._id));
+  const counts = await deliveryCounts(db, rows);
   const last = rows.at(-1);
   const nextCursor = candidates.length > limit.data && last
     ? Buffer.from(JSON.stringify({ created_at: last.createdAt.toISOString(), id: last._id })).toString('base64url')
     : null;
   return c.json({
-    rows: rows.map((n) => ({
-      ...toWire(n),
-      recipients: counts.recipients.get(n._id) ?? null,
-      reads: counts.states.get(n._id)?.reads ?? 0,
-      ...(n.requiresAcknowledgment && { acknowledgments: counts.states.get(n._id)?.acknowledged ?? 0 }),
-    })),
+    rows: rows.map((n) => {
+      const wire = toWire(n);
+      if (n.targetAudience !== 'campaign') {
+        const count = counts.legacy.get(n._id);
+        return {
+          ...wire,
+          recipients: counts.recipients.get(n._id) ?? null,
+          reads: count?.read ?? 0,
+          ...(n.requiresAcknowledgment && { acknowledgments: count?.acknowledged ?? 0 }),
+        };
+      }
+      const count = counts.campaigns.get(n._id);
+      const accepted = count?.accepted ?? 0;
+      const report = {
+        queued: wire.status === 'scheduled' ? accepted : 0,
+        accepted,
+        opened: count?.opened ?? 0,
+        read: count?.read ?? 0,
+        dismissed: count?.dismissed ?? 0,
+        acknowledged: n.requiresAcknowledgment ? count?.acknowledged ?? 0 : null,
+        failed: null,
+        provider_accepted: null,
+      };
+      return {
+        ...wire,
+        recipients: count?.accepted ?? null,
+        reads: report.read,
+        ...(n.requiresAcknowledgment && { acknowledgments: report.acknowledged }),
+        in_app_reporting: report,
+      };
+    }),
     next_cursor: nextCursor,
   });
 });

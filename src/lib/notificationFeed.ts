@@ -119,19 +119,25 @@ export async function reachableNotification(db: Db, userId: string, id: string, 
   return collections.notifications(db).findOne({ ...filter, _id: id });
 }
 
-/** Records that [userId] read (and, with [dismiss], dismissed) notification [id]. Repeating it changes nothing. */
-export async function markNotification(db: Db, userId: string, id: string, { dismiss = false, now = new Date() } = {}) {
-  await collections.notificationStates(db).updateOne(
-    { _id: `${userId}:${id}` },
-    [{
-      $set: {
-        userId, notificationId: id,
-        readAt: { $ifNull: ['$readAt', now] },
-        dismissedAt: dismiss ? { $ifNull: ['$dismissedAt', now] } : { $ifNull: ['$dismissedAt', null] },
-      },
-    }],
-    { upsert: true },
-  );
+/** Record the first read, explicit open or dismissal for this account and notice. */
+export async function markNotification(
+  db: Db, userId: string, id: string, { dismiss = false, open = false, now = new Date() } = {},
+) {
+  const states = collections.notificationStates(db);
+  const filter = { _id: `${userId}:${id}` };
+  const update = [{
+    $set: {
+      userId, notificationId: id,
+      readAt: { $ifNull: ['$readAt', now] },
+      dismissedAt: { $ifNull: ['$dismissedAt', dismiss ? now : null] },
+      // A tap may reach the Server after a dismissal sent by the same account.
+      ...(open && { openedAt: { $ifNull: ['$openedAt', now] } }),
+    },
+  }];
+  await states.updateOne(filter, update, { upsert: true }).catch(error => {
+    if (error?.code !== 11000) throw error;
+    return states.updateOne(filter, update);
+  });
 }
 
 /** Record explicit acknowledgement once. An acknowledgement marks the notice read. */

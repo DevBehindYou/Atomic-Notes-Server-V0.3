@@ -280,6 +280,7 @@ export type NotificationStateDoc = {
   readAt: Date | null;
   dismissedAt: Date | null;
   acknowledgedAt?: Date;
+  openedAt?: Date;
 };
 
 /** A user an Active/Inactive notification was published to. `_id` is `${notificationId}:${userId}`. */
