@@ -54,7 +54,9 @@ const draftFields = z
     icon: z.enum(['info', 'update', 'security', 'status', 'energy']).optional(),
     language: z.enum(['en', 'hi', 'ar', 'ja']).optional(),
     dismissible: z.boolean(),
+    requires_acknowledgment: z.literal(true).optional(),
     starts_at: z.iso.datetime({ precision: 3 }).optional(),
+    ends_at: z.iso.datetime({ precision: 3 }).optional(),
     hours: z.union([z.literal(24), z.literal(72), z.literal(168), z.literal(720)]),
     button: z
       .object({ label: z.string().trim().min(1).max(40), url: destination })
@@ -64,7 +66,10 @@ const draftFields = z
   })
   .strict();
 const singleAction = (value: { link?: string; button?: object }) => !(value.link && value.button);
-const draft = draftFields.refine(singleAction, 'Use one destination style');
+const validBehavior = (value: { requires_acknowledgment?: true; dismissible: boolean }) =>
+  !value.requires_acknowledgment || !value.dismissible;
+const draft = draftFields.refine(singleAction, 'Use one destination style')
+  .refine(validBehavior, 'Acknowledgment required notices start pinned');
 // Save only content. Recipients and review proofs never enter the reusable draft.
 const content = draftFields
   .omit({ audience: true })
@@ -73,7 +78,8 @@ const content = draftFields
     description: z.string().trim().max(800),
   })
   .refine((v) => Boolean(v.subject || v.description), 'Add a title or message')
-  .refine(singleAction, 'Use one destination style');
+  .refine(singleAction, 'Use one destination style')
+  .refine(validBehavior, 'Acknowledgment required notices start pinned');
 const linkLabels = { en: 'Open link', hi: 'लिंक खोलें', ar: 'فتح الرابط', ja: 'リンクを開く' };
 const version = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 export const draftSchema = z.discriminatedUnion('action', [
@@ -122,6 +128,7 @@ export const campaignSchema = z.discriminatedUnion('action', [
 type Receipt = {
   operator?: string;
   startsAt?: Date;
+  expiresAt?: Date;
   _id: string;
   proof: string;
   digest: string;
@@ -139,7 +146,7 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
   // proof cannot authorize a normal audience or a different recipient.
   if (
     a.scope === 'test' &&
-    (d.starts_at ||
+    (d.starts_at || d.ends_at || d.requires_acknowledgment ||
       !d.dismissible ||
       d.hours !== 24 ||
       d.priority !== 'normal' ||
@@ -160,7 +167,8 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
       row.digest !== digest
     )
       throw httpError('request_id_conflict', 409);
-    return { id: d.id, count: row.count, published: row.published, starts_at: row.startsAt ?? null };
+    return { id: d.id, count: row.count, published: row.published, starts_at: row.startsAt ?? null,
+      ...(row.expiresAt && { expires_at: row.expiresAt }) };
   };
   try {
     return await withTransaction(
@@ -169,8 +177,13 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
         if (existing) return saved(existing);
         if (issued > Date.now() || Date.now() - issued > 600000) throw httpError('review_expired', 409);
         const start = d.starts_at ? new Date(d.starts_at) : undefined;
-        if (start && (start.getTime() <= Date.now() || start.getTime() > issued + 90 * 86400000))
+        const end = d.ends_at ? new Date(d.ends_at) : undefined;
+        const now = new Date();
+        const delivery = start ?? now;
+        if (start && (+start <= +now || +start > issued + 90 * 86400000))
           throw httpError('invalid_schedule', 409);
+        if (end && (+end <= +delivery || +end > +(start ?? new Date(issued)) + 30 * 86400000))
+          throw httpError('invalid_expiry', 409);
         const ids = a.scope === 'direct' ? [a.user_id] : a.scope === 'selected' ? [...new Set(a.ids)] : undefined;
         const page = await listUsers(
           db,
@@ -202,26 +215,30 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
           }, { session, maxTimeMS: 5000 });
           return {
             recipients, issued, proof,
+            expires_at: end ?? new Date(+(start ?? new Date(issued)) + d.hours * 3600000),
             counts: { accounts: recipients.length, active_native_sessions: activeSessions, eligible_devices: null },
           };
         }
         if (input.proof !== proof) throw httpError('stale_review', 409);
-        const now = new Date();
-        if (start && start <= now) throw httpError('invalid_schedule', 409);
+        const publishedAt = new Date();
+        if (start && start <= publishedAt) throw httpError('invalid_schedule', 409);
+        if (end && end <= publishedAt) throw httpError('invalid_expiry', 409);
+        const expiresAt = end ?? new Date(+(start ?? publishedAt) + d.hours * 3600000);
         const record = {
           operator: actor,
           ...(start && { startsAt: start }),
+          expiresAt,
           _id: d.id,
           proof,
           digest,
           count: recipients.length,
-          published: now,
+          published: publishedAt,
         };
         // One counter document per operator. A receipt replay never consumes another slot.
         const counters = db.collection<{ _id: string; window: number; count: number }>(
           'controller_campaign_limits',
         );
-        const window = Math.floor(now.getTime() / 60000);
+        const window = Math.floor(publishedAt.getTime() / 60000);
         const counter = await counters.findOne({ _id: actor }, { session });
         const count = (counter?.window === window ? counter.count : 0) + 1;
         if (count > 5) throw httpError('campaign_rate_limit', 429);
@@ -237,6 +254,7 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
             status: start ? 'scheduled' : 'active',
             ...(start && { startsAt: start }),
             dismissible: d.dismissible,
+            ...(d.requires_acknowledgment && { requiresAcknowledgment: true as const }),
             action: d.button?.label ?? (d.link ? linkLabels[d.language ?? 'en'] : null),
             actionUrl: d.button?.url ?? d.link ?? null,
             ...(d.link && { actionStyle: 'link' as const }),
@@ -246,8 +264,8 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
             icon: d.icon ?? null,
             minAppVersion: null,
             maxAppVersion: null,
-            createdAt: start ?? now,
-            expiresAt: new Date((start ?? now).getTime() + d.hours * 3600000),
+            createdAt: start ?? publishedAt,
+            expiresAt,
           },
           { session },
         );
@@ -263,7 +281,7 @@ export async function campaign(db: Db, input: z.infer<typeof campaignSchema>, ac
           kind: 'notification', action: a.scope === 'test' ? 'inbox_test_published' : 'campaign_published',
           scope: noticeScope(a.scope, a.scope === 'direct'),
           facts: noticeFacts(d.id, null, start ? 'scheduled' : 'active', recipients.length),
-        }, d.id, now);
+        }, d.id, publishedAt);
         return saved(record);
       },
       { readConcern: { level: 'snapshot' } },

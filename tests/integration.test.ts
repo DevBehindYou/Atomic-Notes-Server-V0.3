@@ -2254,6 +2254,79 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     });
   }
 
+  await t.test('private notice acknowledgment is explicit, owner scoped and retained after withdrawal', async () => {
+    const reader = await user(), second = await user(), outside = await user();
+    const hours = 24;
+    const end = new Date(Date.now() + 2 * 60 * 60 * 1000);
+    const draft = {
+      id: randomUUID(), audience: { scope: 'selected', ids: [reader.id,second.id] },
+      subject: 'Synthetic acknowledgment', description: 'Read and explicitly acknowledge',
+      type: 'general', priority: 'normal', dismissible: false, requires_acknowledgment: true,
+      hours, ends_at: end.toISOString(),
+    };
+    const adminCall = (path: string, method: string, body?: object) =>
+      request('/admin/' + path, method, body, undefined, 'test-admin-key');
+    const preview = (value: object) => adminCall('campaigns', 'POST', { action: 'preview', draft: value });
+    const publish = (value: object, review: { proof: string; issued: number }) =>
+      adminCall('campaigns', 'POST', { action:'publish', draft:value, issued:review.issued, proof:review.proof });
+    const path = '/notifications/' + draft.id;
+    const post = (action: string, token?: string) => request(path + '/' + action, 'POST', undefined, token);
+    const row = async (token: string, id = draft.id) => {
+      const r = await request('/notifications', 'GET', undefined, token);
+      assert.equal(r.status, 200);
+      return ((await json(r)).rows as {id: string; is_read: boolean; dismissible: boolean; acknowledged_at: string | null; requires_acknowledgment: boolean}[])
+        .find(x => x.id === id);
+    };
+    assert.equal((await preview({ ...draft, dismissible: true })).status,400);
+    assert.equal((await preview({ ...draft, ends_at:new Date(Date.now()-1000).toISOString() })).status,409);
+    const response = await preview(draft);
+    assert.equal(response.status,200);
+    const { expires_at, proof, issued } = await json(response);
+    const review = { proof, issued };
+    assert.equal(expires_at, end.toISOString());
+    assert.equal((await publish({ ...draft, ends_at:new Date(+end+1000).toISOString() },review)).status,409);
+    assert.equal((await publish({ ...draft, requires_acknowledgment: undefined },review)).status,409);
+    const published = await publish(draft,review);
+    assert.equal(published.status,200);
+    assert.equal((await json(published)).expires_at,end.toISOString());
+    assert.equal((await post('acknowledge')).status,401);
+    assert.equal((await post('acknowledge',outside.token)).status,404);
+    assert.equal((await post('dismiss',reader.token)).status,409);
+    assert.equal((await request('/notifications/read-all','POST',undefined,reader.token)).status,200);
+    const seen = await row(reader.token);
+    assert.deepEqual([seen?.is_read,seen?.dismissible,seen?.requires_acknowledgment,seen?.acknowledged_at],[true,false,true,null]);
+
+    const acks = await Promise.all([post('acknowledge',reader.token),post('acknowledge',reader.token)]);
+    assert.ok(acks.every(r => r.status === 200));
+    const results = await Promise.all(acks.map(json));
+    assert.deepEqual(results[0],results[1]);
+    const receipt = results[0].acknowledged_at;
+    assert.ok(Number.isFinite(Date.parse(receipt)));
+    const confirmed = await row(reader.token);
+    assert.deepEqual([confirmed?.acknowledged_at,confirmed?.dismissible],[receipt,true]);
+    assert.deepEqual((await row(second.token))?.acknowledged_at,null);
+    assert.equal((await post('dismiss',second.token)).status,409);
+    const report = (await json(await adminCall('notifications','GET'))).rows as {
+      id:string;reads:number;acknowledgments:number;status:string
+    }[];
+    assert.deepEqual(report.filter(r=>r.id===draft.id).map(r=>[r.reads,r.acknowledgments]),[[1,1]]);
+    assert.equal((await post('dismiss',reader.token)).status,200);
+    assert.equal(await row(reader.token),undefined);
+
+    const { feedFor } = await import('../src/lib/notificationFeed');
+    assert.ok((await feedFor(db,second.id,null,new Date(+end-1))).some(x=>x.notification._id===draft.id));
+    assert.ok(!(await feedFor(db,second.id,null,end)).some(x=>x.notification._id===draft.id));
+    assert.equal((await adminCall('notifications?id='+draft.id,'DELETE')).status,409);
+    assert.equal((await adminCall('notifications','PATCH',{id:draft.id,status:'resolved'})).status,200);
+    assert.equal(await row(second.token),undefined);
+    assert.equal((await post('acknowledge',second.token)).status,404);
+    const state = await collections.notificationStates(db).findOne({_id:reader.id+':'+draft.id});
+    assert.equal(state?.acknowledgedAt?.toISOString(),receipt);
+    assert.equal(await collections.notificationRecipients(db).countDocuments({notificationId:draft.id}),2);
+    const refreshed = (await json(await adminCall('notifications','GET'))).rows as typeof report;
+    assert.deepEqual(refreshed.filter(r=>r.id===draft.id).map(r=>[r.acknowledgments,r.status]),[[1,'resolved']]);
+  });
+
   await t.test('failed republication cannot extend an existing notification audience', async () => {
     const recipient = await user();
     const id = randomUUID();
