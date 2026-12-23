@@ -38,6 +38,7 @@ const campaigns = (db: Db) => db.collection<Campaign>('controller_rewards');
 // Permanent digest reservations prevent reusing even a spent, expired or cancelled code.
 const reservations = (db: Db) => db.collection<{ _id: string; campaignId: string }>('controller_reward_codes');
 const durable = { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } } as const;
+const noticeWriteOptions = { ...durable, timeoutMS: 750 };
 const paused = () => process.env.CONTROLLER_PAUSE_FINANCE === 'true';
 const publishingPaused = () => process.env.CONTROLLER_PAUSE_PUBLISHING === 'true';
 function summary(c: Campaign, now: string) {
@@ -73,7 +74,7 @@ async function deliverNotice(db: Db, rewardId: string, { userId, receipt }: Rewa
         minAppVersion: null, maxAppVersion: null,
         createdAt: now, expiresAt: new Date(+now + 30 * day),
       }, { session });
-    }, durable);
+    }, noticeWriteOptions);
   } catch {
     // The transaction leaves the receipt pending. The caller can retry notice delivery.
     console.warn('reward_notice_delivery_pending');
@@ -196,7 +197,7 @@ async function settle(db: Db, userId: string, request: { reward_id: string } | {
     const campaign = await col.findOne({ _id: reward_id, ...audience(userId, codeHash) }, { session });
     if (!campaign) throw httpError('reward_unavailable', 409);
     const prior = campaign.claims.find(c => c.userId === userId);
-    if (prior && prior.codeHash === codeHash) return prior;
+    if (prior && prior.codeHash === codeHash) return { claim: prior, created: false };
     if (prior || (codeHash && campaign.claims.some(c => c.codeHash === codeHash))) {
       throw httpError('reward_unavailable', 409);
     }
@@ -229,8 +230,8 @@ async function settle(db: Db, userId: string, request: { reward_id: string } | {
       resultingCoins: total, resultingEnergy: wallet.energy, note: 'Reward · ' + title, createdAt: now,
       coinOperationId: operation, lotIds: wallet.coinLotsVersion === 1 ? [operation] : [],
     }, wallet);
-    return claim;
+    return { claim, created: true };
   }, durable);
-  if (settled?.notice === 'pending') await deliverNotice(db, settled.receipt.reward_id, settled);
-  return settled?.receipt ?? null;
+  if (settled?.created) await deliverNotice(db, settled.claim.receipt.reward_id, settled.claim);
+  return settled?.claim.receipt ?? null;
 }

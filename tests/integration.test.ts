@@ -886,6 +886,8 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     const ledger = await collections.energyLedger(db).find({ userId: account.id }).toArray();
     const lots = await collections.coinLots(db).find({ userId: account.id }).toArray();
     assert.equal(ledger.filter(e => e._id === receipt.receipt_id).length, 1);
+    assert.deepEqual(await json(await claim()), receipt);
+    assert.equal(await dbNotices.countDocuments({ _id: receipt.receipt_id }), 0, 'Receipt replay returns without a delivery attempt');
     assert.equal((await manage({ action: 'cancel', ...key })).status, 200);
     process.env.CONTROLLER_PAUSE_FINANCE = 'true';
     process.env.CONTROLLER_PAUSE_PUBLISHING = 'true';
@@ -918,6 +920,29 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     assert.equal(dismissed.status, 200);
     assert.equal((await manage(retry)).status, 200);
     assert.ok(!(await rows(account.token)).some(n => n.id === receipt.receipt_id), 'Retry must not restore dismissed receipts');
+  });
+
+  await t.test('CT45 preserves older receipt replay without inferring notice work', async () => {
+    const account = await user();
+    const rewardId = randomUUID();
+    const since = Date.now();
+    const receipt = { reward_id: rewardId, coins: 8, receipt_id: randomUUID(), claimed_at: new Date(since).toISOString() };
+    await db.collection('controller_rewards').insertOne({
+      _id: rewardId, createdAt: new Date(since), createdBy: 'synthetic-owner',
+      command: { request_id: rewardId, action: 'create', kind: 'promotion', title: 'Older reward', coins: 8,
+        starts_at: new Date(since - 60000).toISOString(), ends_at: new Date(since + 60000).toISOString(),
+        recipients: [account.id] },
+      claims: [{ userId: account.id, receipt }],
+    });
+    const before = await wallet(account.id);
+    const replay = await request('/energy/rewards/claim', 'POST', { reward_id: rewardId }, account.token);
+    assert.equal(replay.status, 200);
+    assert.deepEqual(await json(replay), receipt);
+    const retry = await request('/admin/rewards', 'POST', { action: 'retry_notices', reward_id: rewardId }, undefined, 'test-admin-key');
+    assert.equal(retry.status, 200);
+    assert.deepEqual((await json(retry)).reward.notice_delivery, { pending: 0, delivered: 0, untracked: 1 });
+    assert.equal(await collections.notifications(db).countDocuments({ _id: receipt.receipt_id }), 0);
+    assert.deepEqual(await wallet(account.id), before);
   });
 
   await t.test('CT35 named offers pay once across races, cancellation, pause and lost responses', async () => {
