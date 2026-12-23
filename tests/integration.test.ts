@@ -927,13 +927,14 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     const rewardId = randomUUID();
     const since = Date.now();
     const receipt = { reward_id: rewardId, coins: 8, receipt_id: randomUUID(), claimed_at: new Date(since).toISOString() };
-    await db.collection('controller_rewards').insertOne({
+    const previous = {
       _id: rewardId, createdAt: new Date(since), createdBy: 'synthetic-owner',
       command: { request_id: rewardId, action: 'create', kind: 'promotion', title: 'Older reward', coins: 8,
         starts_at: new Date(since - 60000).toISOString(), ends_at: new Date(since + 60000).toISOString(),
         recipients: [account.id] },
       claims: [{ userId: account.id, receipt }],
-    });
+    };
+    await db.collection<typeof previous>('controller_rewards').insertOne(previous);
     const before = await wallet(account.id);
     const replay = await request('/energy/rewards/claim', 'POST', { reward_id: rewardId }, account.token);
     assert.equal(replay.status, 200);
