@@ -43,7 +43,9 @@ export async function closeDb(): Promise<void> {
  * this is the Node-side replacement for what a Postgres SECURITY DEFINER
  * function got for free from being one transaction on the server.
  */
-export async function withTransaction<T>(fn: (session: import('mongodb').ClientSession) => Promise<T>, options: import('mongodb').TransactionOptions = {}): Promise<T> {
+export async function withTransaction<T>(fn: (session: import('mongodb').ClientSession) => Promise<T>,
+  options: NonNullable<Parameters<import('mongodb').ClientSession['withTransaction']>[1]> = {},
+): Promise<T> {
   await ensureConnected();
   const session = client.startSession();
   try {
