@@ -23,26 +23,61 @@ const create = z.strictObject({
 }).refine(({ code_hashes, recipients }) => !code_hashes || code_hashes.length <= recipients.length)
   .refine(({ starts_at, ends_at }) => ends_at > starts_at && Date.parse(ends_at) - Date.parse(starts_at) <= 30 * day);
 export const rewardCommand = z.union([create, z.strictObject({ action: z.literal('cancel'), reward_id: id }),
+  z.strictObject({ action: z.literal('retry_notices'), reward_id: id }),
   z.strictObject({ action: z.literal('list'), before: id.optional() })]);
 const claim = z.strictObject({ reward_id: id });
 type Receipt = { reward_id: string; coins: number; claimed_at: string; receipt_id: string };
+type RewardClaim = { userId: string; receipt: Receipt; codeHash?: string; notice?: 'pending' | 'delivered' };
 type Campaign = {
   _id: string; command: z.output<typeof create>; createdAt: Date; createdBy: string;
   // Coded offers leave command.recipients empty, so even a CT35 rollback cannot grant them without a code.
   codeRecipients?: string[];
-  cancelledAt?: Date; cancelledBy?: string; claims: { userId: string; receipt: Receipt; codeHash?: string }[];
+  cancelledAt?: Date; cancelledBy?: string; claims: RewardClaim[];
 };
 const campaigns = (db: Db) => db.collection<Campaign>('controller_rewards');
 // Permanent digest reservations prevent reusing even a spent, expired or cancelled code.
 const reservations = (db: Db) => db.collection<{ _id: string; campaignId: string }>('controller_reward_codes');
 const durable = { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } } as const;
 const paused = () => process.env.CONTROLLER_PAUSE_FINANCE === 'true';
+const publishingPaused = () => process.env.CONTROLLER_PAUSE_PUBLISHING === 'true';
 function summary(c: Campaign, now: string) {
   const { kind, title, coins, starts_at, ends_at, recipients } = c.command;
+  const notice_delivery = { pending: 0, delivered: 0, untracked: 0 };
+  for (const claim of c.claims) notice_delivery[claim.notice ?? 'untracked']++;
   return { id: c._id, kind, title, coins, starts_at, ends_at, recipient_count: (c.codeRecipients ?? recipients).length,
     ...(c.command.code_hashes && { code_quota: c.command.code_hashes.length }),
-    claimed_count: c.claims.length,
+    claimed_count: c.claims.length, notice_delivery,
     status: c.cancelledAt ? 'cancelled' : now < starts_at ? 'scheduled' : now >= ends_at ? 'ended' : 'active' };
+}
+
+/** Publication is isolated from settlement. The receipt ID also identifies its one inbox row. */
+async function deliverNotice(db: Db, rewardId: string, { userId, receipt }: RewardClaim) {
+  if (publishingPaused()) return;
+  try {
+    await withTransaction(async session => {
+      const campaign = await campaigns(db).findOneAndUpdate(
+        { _id: rewardId, claims: { $elemMatch: { userId, 'receipt.receipt_id': receipt.receipt_id, notice: 'pending' } } },
+        { $set: { 'claims.$.notice': 'delivered' } },
+        { session, returnDocument: 'before', projection: { 'command.title': 1 } },
+      );
+      if (!campaign) return;
+      const now = new Date();
+      await collections.notifications(db).insertOne({
+        _id: receipt.receipt_id,
+        type: 'atomic_energy',
+        subject: 'Reward received',
+        description: `${campaign.command.title} · ${receipt.coins} ${receipt.coins === 1 ? 'coin' : 'coins'} credited.`,
+        priority: 'normal', status: 'active', dismissible: true,
+        icon: 'energy', action: 'Open Energy', actionUrl: '/energypage',
+        targetAudience: 'reward', targetUserId: userId,
+        minAppVersion: null, maxAppVersion: null,
+        createdAt: now, expiresAt: new Date(+now + 30 * day),
+      }, { session });
+    }, durable);
+  } catch {
+    // The transaction leaves the receipt pending. The caller can retry notice delivery.
+    console.warn('reward_notice_delivery_pending');
+  }
 }
 
 export async function manageRewards(db: Db, actor: string, input: z.output<typeof rewardCommand>) {
@@ -62,6 +97,16 @@ export async function manageRewards(db: Db, actor: string, input: z.output<typeo
     const current = await col.findOne({ _id: input.reward_id });
     if (!current) throw httpError('reward_unavailable', 409);
     return { reward: summary(current, as_of) };
+  }
+  if (input.action === 'retry_notices') {
+    const current = await col.findOne({ _id: input.reward_id });
+    if (!current) throw httpError('reward_unavailable', 409);
+    for (const claim of current.claims) {
+      if (claim.notice === 'pending') await deliverNotice(db, current._id, claim);
+    }
+    const updated = await col.findOne({ _id: current._id });
+    if (!updated) throw httpError('reward_unavailable', 409);
+    return { reward: summary(updated, as_of) };
   }
   // The immutable create request is also the retry key. Replaying never reopens a campaign.
   const existing = await col.findOne({ _id: input.request_id });
@@ -143,7 +188,7 @@ export async function redeemReward(db: Db, userId: string, raw: string) {
 
 async function settle(db: Db, userId: string, request: { reward_id: string } | { codeHash: string }) {
   const codeHash = 'codeHash' in request ? request.codeHash : undefined;
-  return withTransaction(async session => {
+  const settled = await withTransaction(async session => {
     const col = campaigns(db);
     const reward_id = 'reward_id' in request ? request.reward_id :
       (await reservations(db).findOne({ _id: request.codeHash }, { session }))?.campaignId;
@@ -151,7 +196,7 @@ async function settle(db: Db, userId: string, request: { reward_id: string } | {
     const campaign = await col.findOne({ _id: reward_id, ...audience(userId, codeHash) }, { session });
     if (!campaign) throw httpError('reward_unavailable', 409);
     const prior = campaign.claims.find(c => c.userId === userId);
-    if (prior && prior.codeHash === codeHash) return prior.receipt;
+    if (prior && prior.codeHash === codeHash) return prior;
     if (prior || (codeHash && campaign.claims.some(c => c.codeHash === codeHash))) {
       throw httpError('reward_unavailable', 409);
     }
@@ -160,12 +205,13 @@ async function settle(db: Db, userId: string, request: { reward_id: string } | {
     const now = new Date();
     if (!(await eligibleKinds(db, userId, now, session)).includes(kind)) throw httpError('reward_unavailable', 409);
     const receipt = { reward_id, coins, claimed_at: now.toISOString(), receipt_id: randomUUID() };
+    const claim: RewardClaim = { userId, receipt, notice: 'pending', ...(codeHash && { codeHash }) };
     // A cancellation or concurrent claim conflicts on this document. Retry the entire
     // transaction so the loser sees either a closed window or the original receipt.
     const reserved = await col.updateOne({
       _id: reward_id, ...available(userId, receipt.claimed_at, codeHash),
       ...(codeHash && { 'claims.codeHash': { $ne: codeHash } }),
-    }, { $push: { claims: { userId, receipt, ...(codeHash && { codeHash }) } } }, { session });
+    }, { $push: { claims: claim } }, { session });
     if (!reserved.modifiedCount) throw httpError('reward_unavailable', 409);
 
     const wallets = collections.atomicUsers(db);
@@ -183,6 +229,8 @@ async function settle(db: Db, userId: string, request: { reward_id: string } | {
       resultingCoins: total, resultingEnergy: wallet.energy, note: 'Reward · ' + title, createdAt: now,
       coinOperationId: operation, lotIds: wallet.coinLotsVersion === 1 ? [operation] : [],
     }, wallet);
-    return receipt;
+    return claim;
   }, durable);
+  if (settled?.notice === 'pending') await deliverNotice(db, settled.receipt.reward_id, settled);
+  return settled?.receipt ?? null;
 }

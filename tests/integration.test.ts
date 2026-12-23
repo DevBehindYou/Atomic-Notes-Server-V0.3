@@ -845,6 +845,79 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     assert.deepEqual(await json(await redeem(loser.token, codes[1]!)), denied);
     assert.equal((await json(await manage({ ...offer, request_id: randomUUID() }))).error, 'code_conflict');
     assert.equal(await collections.energyLedger(db).countDocuments({ userId: winner.id, coinsDelta: 9 }), 1);
+    const notice = await collections.notifications(db).findOne({ _id: receipt.receipt_id });
+    assert.equal(notice?.targetUserId, winner.id);
+    assert.equal(notice?.targetAudience, 'reward');
+    assert.ok(!JSON.stringify(notice).includes(codes[0]!));
+  });
+
+  await t.test('CT45 retries a failed inbox insert without touching the settled wallet', async () => {
+    const account = await user(), outside = await user();
+    const dbNotices = collections.notifications(db);
+    const manage = (body: object) => request('/admin/rewards', 'POST', body, undefined, 'test-admin-key');
+    const rewardId = randomUUID();
+    const key = { reward_id: rewardId };
+    const retry = { action: 'retry_notices', ...key };
+    const claim = () => request('/energy/rewards/claim', 'POST', key, account.token);
+    const balance = (await wallet(account.id)).coins;
+    assert.equal((await manage({
+      action: 'create', request_id: rewardId, kind: 'promotion', title: 'Synthetic reward', coins: 7,
+      starts_at: new Date(Date.now() - 60000).toISOString(), ends_at: new Date(Date.now() + 3600000).toISOString(),
+      recipients: [account.id],
+    })).status, 200);
+    assert.equal((await request('/admin/rewards', 'POST', retry, account.token)).status, 401);
+    assert.equal((await manage({ ...retry, coins: 100 })).status, 400);
+    assert.equal((await manage({ ...retry, reward_id: randomUUID() })).status, 409);
+    await db.command({ collMod: dbNotices.collectionName, validator: { targetAudience: { $ne: 'reward' } } });
+    let receipt;
+    try {
+      const settled = await claim();
+      assert.equal(settled.status, 200);
+      receipt = await json(settled);
+      assert.equal(receipt.coins, 7);
+      assert.equal((await wallet(account.id)).coins, balance + 7);
+      assert.equal(await dbNotices.countDocuments({ _id: receipt.receipt_id }), 0);
+      assert.deepEqual((await json(await manage(retry))).reward.notice_delivery, { pending: 1, delivered: 0, untracked: 0 });
+      assert.deepEqual(await json(await claim()), receipt);
+    } finally {
+      await db.command({ collMod: dbNotices.collectionName, validator: {} });
+    }
+    const settledWallet = await wallet(account.id);
+    const ledger = await collections.energyLedger(db).find({ userId: account.id }).toArray();
+    const lots = await collections.coinLots(db).find({ userId: account.id }).toArray();
+    assert.equal(ledger.filter(e => e._id === receipt.receipt_id).length, 1);
+    assert.equal((await manage({ action: 'cancel', ...key })).status, 200);
+    process.env.CONTROLLER_PAUSE_FINANCE = 'true';
+    process.env.CONTROLLER_PAUSE_PUBLISHING = 'true';
+    try {
+      assert.deepEqual((await json(await manage(retry))).reward.notice_delivery, { pending: 1, delivered: 0, untracked: 0 });
+      delete process.env.CONTROLLER_PAUSE_PUBLISHING;
+      const results = await Promise.all([manage(retry), claim(), manage(retry), claim()]);
+      assert.ok(results.every(r => r.status === 200));
+      const [first, replay, second, replay2] = await Promise.all(results.map(json));
+      for (const result of [first, second]) {
+        assert.deepEqual(result.reward.notice_delivery, { pending: 0, delivered: 1, untracked: 0 });
+      }
+      assert.deepEqual(replay, receipt);
+      assert.deepEqual(replay2, receipt);
+    } finally {
+      delete process.env.CONTROLLER_PAUSE_FINANCE;
+      delete process.env.CONTROLLER_PAUSE_PUBLISHING;
+    }
+    assert.deepEqual(await wallet(account.id), settledWallet);
+    assert.deepEqual(await collections.energyLedger(db).find({ userId: account.id }).toArray(), ledger);
+    assert.deepEqual(await collections.coinLots(db).find({ userId: account.id }).toArray(), lots);
+    assert.equal(await dbNotices.countDocuments({ _id: receipt.receipt_id }), 1);
+    const rows = async (token?: string) => (await json(await request(
+      token ? '/notifications' : '/public/notifications/active', 'GET', undefined, token,
+    ))).rows as { id: string; action_url: string }[];
+    assert.equal((await rows(account.token)).find(n => n.id === receipt.receipt_id)?.action_url, '/energypage');
+    assert.ok(!(await rows(outside.token)).some(n => n.id === receipt.receipt_id));
+    assert.ok(!(await rows()).some(n => n.id === receipt.receipt_id));
+    const dismissed = await request('/notifications/' + receipt.receipt_id + '/dismiss', 'POST', undefined, account.token);
+    assert.equal(dismissed.status, 200);
+    assert.equal((await manage(retry)).status, 200);
+    assert.ok(!(await rows(account.token)).some(n => n.id === receipt.receipt_id), 'Retry must not restore dismissed receipts');
   });
 
   await t.test('CT35 named offers pay once across races, cancellation, pause and lost responses', async () => {
