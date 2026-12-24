@@ -39,6 +39,8 @@ const { createNotesRoute } = await import('../src/routes/notes.js');
 const { encryptToken } = await import('../src/lib/crypto.js');
 const { createSession } = await import('../src/lib/session.js');
 const { energyEnsure } = await import('../src/lib/energy.js');
+const { manageOperationalNotices } = await import('../src/lib/operationalNotices.js');
+const { owner: ownerActor } = await import('../src/lib/operatorPolicy.js');
 
 const files = new Map<string, Record<string, unknown>>();
 let failNextPush = false;
@@ -397,5 +399,145 @@ test('CT48 operational notices enforce lifecycle, auth, replay, pause, separatio
     const logoutRes = await req('/auth/logout', { method: 'POST', headers: { authorization: `Bearer ${token}` } });
     assert.equal(logoutRes.status, 200);
     assert.equal((await logoutRes.json() as { ok: boolean }).ok, true);
+  });
+
+  await t.test('future maintenance rejects resolve before start boundary and allows resolve at start', async () => {
+    const key = process.env.ADMIN_API_KEY!;
+    const startMs = Date.now() + 3_600_000;
+    const endMs = startMs + 3_600_000;
+    const scheduled = await adminCall({
+      action: 'schedule',
+      request_id: randomUUID(),
+      surface: 'web',
+      expected_revision: 0,
+      title: 'Future web maintenance',
+      message: 'Not started yet.',
+      announce_at: new Date(startMs - 7_200_000).toISOString(),
+      starts_at: new Date(startMs).toISOString(),
+      ends_at: new Date(endMs).toISOString(),
+    }, key);
+    assert.equal(scheduled.status, 200);
+
+    // Public HTTP resolve before starts_at must return 409 maintenance_not_started and leave maintenance visible.
+    const earlyResolve = await adminCall({
+      action: 'resolve',
+      request_id: randomUUID(),
+      surface: 'web',
+      expected_revision: 1,
+      title: 'Premature resolution',
+      message: 'Should be rejected.',
+    }, key);
+    assert.equal(earlyResolve.status, 409);
+    assert.equal((await earlyResolve.json() as { error: string }).error, 'maintenance_not_started');
+
+    const publicView = await (await req('/public/operational-notices?surface=web')).json() as {
+      notices: Array<{ surface: string; kind: string; phase: string }>;
+    };
+    const webNotice = publicView.notices.find((n) => n.surface === 'web');
+    assert.equal(webNotice?.kind, 'maintenance');
+    assert.equal(webNotice?.phase, 'scheduled');
+
+    // Explicit clock boundary: starts_at - 1ms rejects, exact starts_at succeeds.
+    await assert.rejects(
+      () => manageOperationalNotices(db, {
+        action: 'resolve',
+        request_id: randomUUID(),
+        surface: 'web',
+        expected_revision: 1,
+        title: 'Boundary minus 1ms',
+        message: 'Still before start.',
+      }, ownerActor, false, new Date(startMs - 1)),
+      /maintenance_not_started/,
+    );
+    const atStart = await manageOperationalNotices(db, {
+      action: 'resolve',
+      request_id: randomUUID(),
+      surface: 'web',
+      expected_revision: 1,
+      title: 'Web restored',
+      message: 'Resolved at exact start boundary.',
+    }, ownerActor, false, new Date(startMs)) as { revision: number; current: { kind: string } };
+    assert.equal(atStart.revision, 2);
+    assert.equal(atStart.current.kind, 'resolved');
+
+    // Future maintenance can still be cancelled cleanly with clear.
+    const communitySched = await adminCall({
+      action: 'schedule',
+      request_id: randomUUID(),
+      surface: 'community',
+      expected_revision: 0,
+      title: 'Future community maintenance',
+      message: 'Will be cancelled.',
+      starts_at: new Date(startMs).toISOString(),
+      ends_at: new Date(endMs).toISOString(),
+    }, key);
+    assert.equal(communitySched.status, 200);
+    const cancelled = await adminCall({
+      action: 'clear',
+      request_id: randomUUID(),
+      surface: 'community',
+      expected_revision: 1,
+    }, key);
+    assert.equal(cancelled.status, 200);
+    assert.equal((await cancelled.json() as { current: { kind: string } }).current.kind, 'none');
+  });
+
+  await t.test('publishing pause permits exact read-only receipt replay while blocking new writes and conflicts', async () => {
+    const key = process.env.ADMIN_API_KEY!;
+    const reqId = randomUUID();
+    const incidentInput = {
+      action: 'publish_incident',
+      request_id: reqId,
+      surface: 'android',
+      expected_revision: 0,
+      title: 'Synthetic Android incident',
+      message: 'No account or data changes.',
+      severity: 'critical',
+    };
+    const committed = await adminCall(incidentInput, key);
+    assert.equal(committed.status, 200);
+    const committedBody = await committed.json() as { revision: number; current: { title: string } };
+    assert.equal(committedBody.revision, 1);
+
+    const revBefore = await db.collection('operational_notice_revisions').countDocuments({ surface: 'android' });
+    const auditBefore = await db.collection('controller_operator_audit').countDocuments({ kind: 'notification', scope: 'android' });
+    assert.equal(revBefore, 1);
+    assert.equal(auditBefore, 1);
+
+    process.env.CONTROLLER_PAUSE_PUBLISHING = 'true';
+    try {
+      const replay = await adminCall(incidentInput, key);
+      assert.equal(replay.status, 200);
+      const replayBody = await replay.json() as { revision: number; replayed?: boolean; current: { title: string } };
+      assert.equal(replayBody.replayed, true);
+      assert.equal(replayBody.revision, 1);
+      assert.equal(replayBody.current.title, committedBody.current.title);
+
+      const tampered = await adminCall({ ...incidentInput, title: 'Changed title' }, key);
+      assert.equal(tampered.status, 409);
+      assert.equal((await tampered.json() as { error: string }).error, 'request_id_conflict');
+
+      const newPublish = await adminCall({ ...incidentInput, request_id: randomUUID(), expected_revision: 1 }, key);
+      assert.equal(newPublish.status, 403);
+      assert.equal((await newPublish.json() as { error: string }).error, 'publishing_paused');
+
+      const newSchedule = await adminCall({
+        action: 'schedule',
+        request_id: randomUUID(),
+        surface: 'gateway',
+        expected_revision: 0,
+        title: 'Blocked while paused',
+        message: 'Must fail 403.',
+        starts_at: new Date(Date.now() + 60_000).toISOString(),
+        ends_at: new Date(Date.now() + 3_600_000).toISOString(),
+      }, key);
+      assert.equal(newSchedule.status, 403);
+      assert.equal((await newSchedule.json() as { error: string }).error, 'publishing_paused');
+
+      assert.equal(await db.collection('operational_notice_revisions').countDocuments({ surface: 'android' }), revBefore);
+      assert.equal(await db.collection('controller_operator_audit').countDocuments({ kind: 'notification', scope: 'android' }), auditBefore);
+    } finally {
+      delete process.env.CONTROLLER_PAUSE_PUBLISHING;
+    }
   });
 });

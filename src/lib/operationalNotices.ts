@@ -206,6 +206,19 @@ export function evaluateOperationalVisibility(
   return { visible: true, phase: 'resolved' };
 }
 
+export function canResolveOperationalState(
+  state: OperationalNoticeState,
+  now: Date,
+): { ok: true } | { ok: false; error: 'nothing_to_resolve' | 'maintenance_not_started' } {
+  if (state.kind === 'incident') return { ok: true };
+  if (state.kind !== 'maintenance') return { ok: false, error: 'nothing_to_resolve' };
+  const startsMs = state.starts_at ? Date.parse(state.starts_at) : NaN;
+  if (!Number.isFinite(startsMs) || now.getTime() < startsMs) {
+    return { ok: false, error: 'maintenance_not_started' };
+  }
+  return { ok: true };
+}
+
 function defaultSeverity(kind: 'maintenance' | 'incident' | 'resolved'): OperationalSeverity {
   if (kind === 'incident') return 'critical';
   if (kind === 'maintenance') return 'warning';
@@ -437,6 +450,10 @@ async function applyWrite(
     return { ...existing.response, replayed: true };
   }
 
+  if (publishingPaused && (command.action === 'schedule' || command.action === 'publish_incident')) {
+    throw new PublishingPausedError();
+  }
+
   const head = await heads(db).findOne({ _id: command.surface }, { session });
   const currentRevision = head?.revision ?? 0;
   const currentState = head?.state ?? emptyOperationalState(command.surface);
@@ -453,9 +470,8 @@ async function applyWrite(
     if (publishingPaused) throw new PublishingPausedError();
     nextState = buildStateFromDraft({ ...command, kind: 'incident' }, serverNow, { requireFutureEnd: true });
   } else if (command.action === 'resolve') {
-    if (currentState.kind !== 'maintenance' && currentState.kind !== 'incident') {
-      throw httpError('nothing_to_resolve', 409);
-    }
+    const allowed = canResolveOperationalState(currentState, serverNow);
+    if (!allowed.ok) throw httpError(allowed.error, 409);
     nextState = buildStateFromDraft({ ...command, kind: 'resolved' }, serverNow, { requireFutureEnd: true });
   } else if (command.action === 'clear') {
     if (currentState.kind === 'none') throw httpError('nothing_to_clear', 409);
@@ -561,10 +577,6 @@ export async function manageOperationalNotices(
       evaluated_at: evalTime.toISOString(),
       server_time: serverNow.toISOString(),
     };
-  }
-
-  if (publishingPaused && (command.action === 'schedule' || command.action === 'publish_incident')) {
-    throw new PublishingPausedError();
   }
 
   try {

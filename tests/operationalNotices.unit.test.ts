@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import {
+  canResolveOperationalState,
   emptyOperationalState,
   evaluateOperationalVisibility,
   operationalNoticeCommand,
@@ -140,4 +141,35 @@ test('operationalNoticeCommand validates strict UTC ISO, plain text, and target 
   assert.deepEqual(operationalNoticeQuery.parse({}), {});
   assert.deepEqual(operationalNoticeQuery.parse({ surface: 'android' }), { surface: 'android' });
   assert.throws(() => operationalNoticeQuery.parse({ surface: 'ios_invalid' }));
+});
+
+test('canResolveOperationalState enforces exact maintenance start boundary', () => {
+  const maint = {
+    kind: 'maintenance' as const,
+    surface: 'sync' as const,
+    title: 'Planned maintenance',
+    message: 'Starts at 02:00 UTC.',
+    severity: 'warning' as const,
+    announce_at: '2026-12-25T01:00:00.000Z',
+    starts_at: '2026-12-25T02:00:00.000Z',
+    ends_at: '2026-12-25T04:00:00.000Z',
+  };
+  assert.deepEqual(canResolveOperationalState(maint, new Date('2026-12-25T01:59:59.999Z')), {
+    ok: false,
+    error: 'maintenance_not_started',
+  });
+  assert.deepEqual(canResolveOperationalState(maint, new Date('2026-12-25T02:00:00.000Z')), { ok: true });
+  assert.deepEqual(canResolveOperationalState({ ...maint, starts_at: null }, new Date('2026-12-25T02:00:00.000Z')), {
+    ok: false,
+    error: 'maintenance_not_started',
+  });
+  assert.deepEqual(canResolveOperationalState({ ...maint, kind: 'incident', starts_at: '2026-12-25T02:00:00.000Z', ends_at: null }, new Date('2026-12-25T02:00:00.000Z')), { ok: true });
+  assert.deepEqual(canResolveOperationalState(emptyOperationalState('sync'), new Date('2026-12-25T02:00:00.000Z')), {
+    ok: false,
+    error: 'nothing_to_resolve',
+  });
+  assert.deepEqual(canResolveOperationalState({ ...maint, kind: 'resolved' }, new Date('2026-12-25T02:00:00.000Z')), {
+    ok: false,
+    error: 'nothing_to_resolve',
+  });
 });
