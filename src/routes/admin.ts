@@ -25,6 +25,7 @@ import { validNoticeAction } from '../lib/noticeDestination.js';
 import { deliveryCounts } from '../lib/notificationReport.js';
 import { manageReleaseNotes, releaseCommand } from '../lib/releaseNotes.js';
 import { manageUpdatePolicy, updateCommand } from '../lib/updatePolicy.js';
+import { manageOperationalNotices, operationalNoticeCommand, PublishingPausedError } from '../lib/operationalNotices.js';
 import { checkLogin, controllerSessionEpoch, recordLoginFailure, recordLoginSuccess, revokeControllerSessions } from '../lib/controllerLogin.js';
 
 import { campaign, campaignSchema } from '../lib/inboxCampaign.js';
@@ -117,6 +118,19 @@ admin.post('/update-policy', async c => {
     return c.json({ error: 'publishing_paused' }, 403);
   }
   return c.json(await manageUpdatePolicy(await getDb(), input));
+});
+
+admin.post('/operational-notices', async c => {
+  const actor = operator(c);
+  const cap = capabilities(actor);
+  if (!cap.owner) return c.json({ error: 'operation_denied' }, 403);
+  const input = operationalNoticeCommand.parse(await c.req.json());
+  try {
+    return c.json(await manageOperationalNotices(await getDb(), input, actor, cap.publishingPaused));
+  } catch (error) {
+    if (error instanceof PublishingPausedError) return c.json({ error: 'publishing_paused' }, 403);
+    throw error;
+  }
 });
 
 admin.post('/policy-schedule', async (c) => {

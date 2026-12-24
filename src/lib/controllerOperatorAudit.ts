@@ -21,6 +21,13 @@ type NoticeFacts = {
   status: string | null;
   recipients: number | null;
 };
+type OperationalNoticeFacts = {
+  surface: string;
+  previous_kind: string | null;
+  next_kind: string;
+  revision: number;
+  restored_from_revision: number | null;
+};
 type SessionFacts = { prior_epoch: number | null; new_epoch: number };
 type PolicyFacts = { previous: CurrentPolicy | null; active: CurrentPolicy; revision: number };
 type Facts =
@@ -36,6 +43,17 @@ type Facts =
         | 'inbox_test_published';
       scope: string;
       facts: NoticeFacts;
+    }
+  | {
+      kind: 'notification';
+      action:
+        | 'operational_notice_scheduled'
+        | 'operational_notice_incident'
+        | 'operational_notice_resolved'
+        | 'operational_notice_cleared'
+        | 'operational_notice_rolled_back';
+      scope: string;
+      facts: OperationalNoticeFacts;
     }
   | { kind: 'session'; action: 'controller_sessions_revoked'; scope: 'controller'; facts: SessionFacts }
   | {
