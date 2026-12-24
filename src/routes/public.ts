@@ -3,12 +3,18 @@ import { getDb } from '../db/mongo.js';
 import { collections } from '../db/collections.js';
 import { noticeActionWire } from '../lib/noticeDestination.js';
 import { listReleaseNotes, releaseList } from '../lib/releaseNotes.js';
+import { checkUpdate, updateQuery } from '../lib/updatePolicy.js';
 
 const publicRoute = new Hono();
 
 publicRoute.get('/release-notes', async (c) => {
   const query = releaseList.parse(c.req.query());
   return c.json(await listReleaseNotes(await getDb(), query));
+});
+
+publicRoute.get('/update-policy', async c => {
+  const sample = updateQuery.parse(c.req.query());
+  return c.json(await checkUpdate(await getDb(), sample));
 });
 
 /**

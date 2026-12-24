@@ -2,9 +2,9 @@ import type { Db } from 'mongodb';
 import { z } from 'zod';
 import { httpError } from './httpError.js';
 
-const platform = z.enum(['android', 'ios', 'web']);
-const version = z.string().regex(/^\d{1,5}\.\d{1,5}\.\d{1,5}$/);
-const versionKey = (value: string) => value.split('.').map(part => part.padStart(5, '0')).join('.');
+export const releasePlatform = z.enum(['android', 'ios', 'web']);
+export const releaseVersion = z.string().regex(/^\d{1,5}\.\d{1,5}\.\d{1,5}$/);
+export const versionKey = (value: string) => value.split('.').map(part => part.padStart(5, '0')).join('.');
 const releaseId = (p: string, v: string) => p + ':' + versionKey(v);
 const approvedLegacy = new Set(['2.03.4', '2.03.5']);
 
@@ -19,25 +19,29 @@ function approvedDestination(p: string, v: string, destination: string | null) {
 
 const publish = z.strictObject({
   action: z.literal('publish'),
-  platform,
-  version,
-  minimum_version: version,
+  platform: releasePlatform,
+  version: releaseVersion,
+  minimum_version: releaseVersion,
   title: z.string().trim().min(1).max(100),
   notes: z.string().trim().min(1).max(4000),
   download_url: z.string().max(256).nullable(),
 });
-const list = z.strictObject({ platform, before: version.optional() });
+const list = z.strictObject({ platform: releasePlatform, before: releaseVersion.optional() });
 export const releaseList = list;
 export const releaseCommand = z.discriminatedUnion('action', [
   list.extend({ action: z.literal('list') }),
   publish,
-  z.strictObject({ action: z.literal('withdraw'), platform, version }),
+  z.strictObject({ action: z.literal('withdraw'), platform: releasePlatform, version: releaseVersion }),
 ]);
 
 type Release = Omit<z.output<typeof publish>, 'action'>;
 type StoredRelease = Release & { _id: string; publishedAt: Date; withdrawnAt?: Date };
 const releases = (db: Db) => db.collection<StoredRelease>('release_notes');
 const pageSize = 20;
+
+export async function findPublishedRelease(db: Db, platform: string, version: string) {
+  return releases(db).findOne({ _id: releaseId(platform, version), withdrawnAt: { $exists: false } });
+}
 
 function wire(row: StoredRelease) {
   const { platform, version, minimum_version, title, notes, download_url, publishedAt, withdrawnAt } = row;

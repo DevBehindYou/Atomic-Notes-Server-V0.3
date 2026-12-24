@@ -24,6 +24,7 @@ import { AUDIENCES, audienceUserIds } from '../lib/notificationFeed.js';
 import { validNoticeAction } from '../lib/noticeDestination.js';
 import { deliveryCounts } from '../lib/notificationReport.js';
 import { manageReleaseNotes, releaseCommand } from '../lib/releaseNotes.js';
+import { manageUpdatePolicy, updateCommand } from '../lib/updatePolicy.js';
 import { checkLogin, controllerSessionEpoch, recordLoginFailure, recordLoginSuccess, revokeControllerSessions } from '../lib/controllerLogin.js';
 
 import { campaign, campaignSchema } from '../lib/inboxCampaign.js';
@@ -106,6 +107,16 @@ admin.post('/release-notes', async c => {
     return c.json({ error: 'publishing_paused' }, 403);
   }
   return c.json(await manageReleaseNotes(await getDb(), input));
+});
+
+admin.post('/update-policy', async c => {
+  const cap = capabilities(operator(c));
+  if (!cap.owner) return c.json({ error: 'operation_denied' }, 403);
+  const input = updateCommand.parse(await c.req.json());
+  if (input.action === 'set' && cap.publishingPaused) {
+    return c.json({ error: 'publishing_paused' }, 403);
+  }
+  return c.json(await manageUpdatePolicy(await getDb(), input));
 });
 
 admin.post('/policy-schedule', async (c) => {
