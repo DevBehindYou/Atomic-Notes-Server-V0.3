@@ -4,6 +4,7 @@ import { collections } from '../db/collections.js';
 import { noticeActionWire } from '../lib/noticeDestination.js';
 import { listReleaseNotes, releaseList } from '../lib/releaseNotes.js';
 import { checkUpdate, updateQuery } from '../lib/updatePolicy.js';
+import { listPublicOperationalNotices, operationalNoticeQuery } from '../lib/operationalNotices.js';
 
 const publicRoute = new Hono();
 
@@ -15,6 +16,13 @@ publicRoute.get('/release-notes', async (c) => {
 publicRoute.get('/update-policy', async c => {
   const sample = updateQuery.parse(c.req.query());
   return c.json(await checkUpdate(await getDb(), sample));
+});
+
+// Purely informational maintenance/incident status notices. Kept separate from
+// Community announcements (/notifications/active) and private inbox campaigns.
+publicRoute.get('/operational-notices', async (c) => {
+  const query = operationalNoticeQuery.parse(c.req.query());
+  return c.json(await listPublicOperationalNotices(await getDb(), query.surface));
 });
 
 /**
