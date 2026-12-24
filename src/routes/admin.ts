@@ -23,6 +23,7 @@ import { coinDetails, coinFingerprint, coinOperationId, creditCoinLot, prepareCo
 import { AUDIENCES, audienceUserIds } from '../lib/notificationFeed.js';
 import { validNoticeAction } from '../lib/noticeDestination.js';
 import { deliveryCounts } from '../lib/notificationReport.js';
+import { manageReleaseNotes, releaseCommand } from '../lib/releaseNotes.js';
 import { checkLogin, controllerSessionEpoch, recordLoginFailure, recordLoginSuccess, revokeControllerSessions } from '../lib/controllerLogin.js';
 
 import { campaign, campaignSchema } from '../lib/inboxCampaign.js';
@@ -95,6 +96,16 @@ admin.post('/rewards', async c => {
   if (actor.role !== 'owner') return c.json({ error: 'operation_denied' }, 403);
   const result = await manageRewards(await getDb(), actor.id, rewardCommand.parse(await c.req.json()));
   return result ? c.json(result) : c.json({ error: 'finance_paused' }, 403);
+});
+
+admin.post('/release-notes', async c => {
+  const actor = operator(c);
+  if (!capabilities(actor).announcements) return c.json({ error: 'operation_denied' }, 403);
+  const input = releaseCommand.parse(await c.req.json());
+  if (input.action === 'publish' && capabilities(actor).publishingPaused) {
+    return c.json({ error: 'publishing_paused' }, 403);
+  }
+  return c.json(await manageReleaseNotes(await getDb(), input));
 });
 
 admin.post('/policy-schedule', async (c) => {
