@@ -776,6 +776,64 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
 
   const wallet = async (id: string) => (await collections.atomicUsers(db).findOne({ _id: id }))!;
   const json = async (response: Response) => await response.json() as any;
+  await t.test('CT46 publishes isolated versioned release notes with safe retry and withdrawal', async () => {
+    const manage = (data: object, key = 'test-admin-key') => request('/admin/release-notes', 'POST', data, undefined, key);
+    const list = (platform: string, before?: string) => request('/public/release-notes?platform=' + platform +
+      (before ? '&before=' + before : ''));
+    const publish = {
+      action: 'publish', platform: 'android', version: '3.10.0', minimum_version: '2.03.5',
+      title: 'Synthetic release', notes: 'Only release metadata.',
+      download_url: 'https://github.com/DevBehindYou/Atomic-Notes-App-V0.3/releases/tag/v3.10.0',
+    };
+    const inboxCount = await collections.notifications(db).countDocuments();
+    assert.equal((await request('/admin/release-notes', 'POST', publish)).status, 401);
+    process.env.CONTROLLER_ACCESS_KEYS = JSON.stringify([{ id: 'campaign', key: 's'.repeat(32), role: 'campaign' }]);
+    try {
+      assert.equal((await manage(publish, 's'.repeat(32))).status, 403);
+    } finally { delete process.env.CONTROLLER_ACCESS_KEYS; }
+    assert.equal((await list('linux')).status, 400);
+    for (const [change, code] of [
+      [{ minimum_version: '3.11.0' }, 'minimum_exceeds_release'],
+      [{ download_url: 'https://example.test/releases/tag/v3.10.0' }, 'invalid_release_destination'],
+      [{ download_url: publish.download_url + '?redirect=https://example.test' }, 'invalid_release_destination'],
+      [{ download_url: publish.download_url.replace('v3.10.0', 'v3.9.0') }, 'invalid_release_destination'],
+      [{ platform: 'ios' }, 'invalid_release_destination'],
+    ] as const) {
+      const refused = await manage({ ...publish, ...change });
+      assert.equal(refused.status, 409);
+      assert.equal((await json(refused)).error, code);
+    }
+    assert.deepEqual(await json(await list('android')), { releases: [], next_before: null });
+    const parallel = await Promise.all([manage(publish), manage(publish)]);
+    assert.ok(parallel.every(r => r.status === 200));
+    const [created, replay] = await Promise.all(parallel.map(json));
+    assert.deepEqual(replay, created);
+    assert.equal((await manage({ ...publish, version: '3.010.0', download_url: null })).status, 409);
+    assert.equal((await manage({ ...publish, title: 'Conflict' })).status, 409);
+    assert.equal((await manage({ ...publish, version: '3.9.0', download_url: null })).status, 200);
+    assert.equal((await manage({ ...publish, platform: 'ios', download_url: null })).status, 200);
+    assert.equal((await manage({ ...publish, platform: 'web', download_url: 'https://atomic-notes-webapp-staging.vercel.app/' })).status, 200);
+    assert.deepEqual((await json(await list('android'))).releases.map((r: { version: string }) => r.version), ['3.10.0','3.9.0']);
+    assert.deepEqual((await json(await list('android', '3.10.0'))).releases.map((r: { version: string }) => r.version), ['3.9.0']);
+    assert.deepEqual((await json(await list('ios'))).releases.map((r: { download_url: string | null }) => r.download_url), [null]);
+    assert.equal((await json(await list('web'))).releases.length, 1);
+    assert.deepEqual(Object.keys(created.release).sort(), [
+      'download_url', 'minimum_version', 'notes', 'platform', 'published_at', 'title', 'version', 'withdrawn_at',
+    ]);
+    const withdraw = { action: 'withdraw', platform: 'android', version: '3.10.0' };
+    process.env.CONTROLLER_PAUSE_PUBLISHING = 'true';
+    try {
+      assert.equal((await manage({ ...publish, version: '3.11.0', download_url: null })).status, 403);
+      const withdrawn = await json(await manage(withdraw));
+      assert.ok(withdrawn.release.withdrawn_at);
+      assert.deepEqual(await json(await manage(withdraw)), withdrawn);
+    } finally { delete process.env.CONTROLLER_PAUSE_PUBLISHING; }
+    assert.equal((await manage(publish)).status, 409);
+    assert.deepEqual((await json(await list('android'))).releases.map((r: { version: string }) => r.version), ['3.9.0']);
+    assert.equal((await json(await manage({ action: 'list', platform: 'android' }))).releases.length, 2);
+    assert.equal(await collections.notifications(db).countDocuments(), inboxCount);
+  });
+
   await t.test('CT36 code campaigns reserve digests atomically and redact them from every response', async () => {
     const a = await user(), b = await user();
     const manage = (data: object) => request('/admin/rewards', 'POST', data, undefined, 'test-admin-key');
