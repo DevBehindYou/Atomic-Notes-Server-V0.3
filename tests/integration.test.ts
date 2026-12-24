@@ -834,6 +834,77 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     assert.equal(await collections.notifications(db).countDocuments(), inboxCount);
   });
 
+  await t.test('CT47 phases version rules without restricting note retries or reading the saved note', async () => {
+    const manage = (body: object, key = 'test-admin-key') =>
+      request('/admin/update-policy', 'POST', body, undefined, key);
+    const check = (clientVersion: string, bucket: number, platform = 'android') =>
+      request(`/public/update-policy?platform=${platform}&client_version=${clientVersion}&bucket=${bucket}`);
+    const android = {
+      platform: 'android', release_version: '4.10.0', from_version: '3.0.0',
+      mode: 'required', rollout_percent: 25,
+    };
+    const destination = 'https://github.com/DevBehindYou/Atomic-Notes-App-V0.3/releases/tag/v4.10.0';
+    const publish = {
+      action: 'publish', platform: 'android', version: android.release_version, minimum_version: '4.2.0',
+      title: 'Synthetic update', notes: 'Policy fixture only.', download_url: destination,
+    };
+    const release = (body: object) => request('/admin/release-notes', 'POST', body, undefined, 'test-admin-key');
+    const set = { action: 'set', expected_revision: 0, rule: android };
+    const read = { action: 'read', platform: 'android' };
+    assert.equal((await request('/admin/update-policy', 'POST', set)).status, 401);
+    assert.equal((await manage(read, 'invalid-test-key')).status, 401);
+    assert.equal((await manage(set)).status, 409);
+    assert.deepEqual(await json(await check('3.1.0', 0)), { status: 'current' });
+    assert.equal((await check('3.1.0', 100)).status, 400);
+    assert.equal((await release(publish)).status, 200);
+    assert.equal((await release({ ...publish, platform: 'ios', download_url: null })).status, 200);
+    assert.equal((await json(await manage({ ...set, rule: { ...android, platform: 'ios' } }))).error, 'release_destination_required');
+    assert.equal((await json(await manage({ ...set, rule: { ...android, from_version: '4.2.0' } }))).error, 'invalid_update_range');
+    const required = { status: 'required', release_version: '4.10.0', download_url: destination };
+    assert.deepEqual(await json(await manage({
+      action: 'preview', rule: android, client_version: '3.1.0', bucket: 24,
+    })), required);
+    assert.deepEqual(await json(await manage(read)), { revision: 0, rule: null });
+    const parallel = await Promise.all([manage(set), manage(set)]);
+    assert.deepEqual(parallel.map(r => r.status).sort(), [200, 409]);
+    const response = await check('3.1.0', 24);
+    assert.match(response.headers.get('cache-control') ?? '', /no-store/);
+    assert.deepEqual(await json(response), required);
+    assert.equal((await json(await check('3.1.0', 25))).status, 'current');
+    assert.equal((await json(await check('2.99.99', 0))).status, 'current');
+    assert.equal((await json(await check('4.9.0', 0))).status, 'optional');
+    assert.equal((await json(await check('4.010.0', 0))).status, 'current');
+    assert.equal((await json(await check('3.1.0', 0, 'web'))).status, 'current');
+
+    const account = await user();
+    const note = row({ title: 'CT47 pending edit', body: 'An unsynced edit stays recoverable.' });
+    const failedRequest = randomUUID();
+    await refill(account.id);
+    failTitle = note.title;
+    try {
+      assert.equal((await push([note], account.token, failedRequest, 'instant')).status, 502);
+      assert.equal((await push([note], account.token, failedRequest, 'instant')).status, 502);
+    } finally { failTitle = ''; }
+    await refill(account.id);
+    assert.equal((await push([note], account.token)).status, 200);
+    const saved = await json(await request('/notes/pull', 'GET', undefined, account.token));
+    assert.equal(saved.rows.find((value: { id: string }) => value.id === note.id)?.body, note.body);
+
+    const optional = { ...android, mode: 'optional', rollout_percent: 100 };
+    assert.deepEqual(await json(await manage({ ...set, rule: optional, expected_revision: 1 })), { revision: 2, rule: optional });
+    assert.equal((await json(await check('3.1.0', 99))).status, 'optional');
+    assert.equal((await release({ action: 'withdraw', platform: 'android', version: publish.version })).status, 200);
+    assert.equal((await json(await check('3.1.0', 0))).status, 'current');
+    process.env.CONTROLLER_PAUSE_PUBLISHING = 'true';
+    try {
+      assert.equal((await manage({ ...set, expected_revision: 2 })).status, 403);
+      assert.equal((await manage({ action: 'clear', platform: 'android', expected_revision: 1 })).status, 409);
+      assert.deepEqual(await json(await manage({ action: 'clear', platform: 'android', expected_revision: 2 })), {
+        revision: 3, rule: null,
+      });
+    } finally { delete process.env.CONTROLLER_PAUSE_PUBLISHING; }
+  });
+
   await t.test('CT36 code campaigns reserve digests atomically and redact them from every response', async () => {
     const a = await user(), b = await user();
     const manage = (data: object) => request('/admin/rewards', 'POST', data, undefined, 'test-admin-key');
