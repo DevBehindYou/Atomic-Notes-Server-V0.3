@@ -26,6 +26,7 @@ import { deliveryCounts } from '../lib/notificationReport.js';
 import { manageReleaseNotes, releaseCommand } from '../lib/releaseNotes.js';
 import { manageUpdatePolicy, updateCommand } from '../lib/updatePolicy.js';
 import { manageOperationalNotices, operationalNoticeCommand, PublishingPausedError } from '../lib/operationalNotices.js';
+import { buildAdminHealthReport, pingDatabaseWithDeadline } from '../lib/serviceHealth.js';
 import { checkLogin, controllerSessionEpoch, recordLoginFailure, recordLoginSuccess, revokeControllerSessions } from '../lib/controllerLogin.js';
 
 import { campaign, campaignSchema } from '../lib/inboxCampaign.js';
@@ -153,15 +154,12 @@ admin.post('/policy-schedule', async (c) => {
 // health
 // ---------------------------------------------------------------------------
 admin.get('/health', async (c) => {
-  // Variable names and problems only, never values.
-  const configuration = getEnvIssues();
-  try {
-    const db = await getDb();
-    await collections.notifications(db).countDocuments({});
-    return c.json({ coin_request_replay: true, db: true, dbError: null, configuration, time: new Date().toISOString() });
-  } catch (e) {
-    return c.json({ coin_request_replay: true, db: false, dbError: e instanceof Error ? e.message : 'DB error', configuration, time: new Date().toISOString() });
-  }
+  // Variable names and problems only, never values. Redacted DB errors only.
+  const report = await buildAdminHealthReport({
+    runPing: () => pingDatabaseWithDeadline(getDb),
+    getEnvIssues,
+  });
+  return c.json(report);
 });
 
 // ---------------------------------------------------------------------------
