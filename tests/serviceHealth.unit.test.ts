@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildAdminHealthReport,
   classifyDatabaseError,
+  pingDatabaseWithDeadline,
   resolveDeployIdentity,
 } from '../src/lib/serviceHealth.js';
 
@@ -36,14 +37,28 @@ test('resolveDeployIdentity accepts only valid hex SHAs and trusted environment 
       environment: 'unknown',
     },
   );
+  // A Vercel production slot does not identify the logical application environment.
   assert.deepEqual(
     resolveDeployIdentity('atomic-notes-server', {
       VERCEL_ENV: 'production',
+      VERCEL_GIT_COMMIT_SHA: 'a6a204d6468b1ab38327edbc2ae4f16810dd097d',
+    }),
+    {
+      service: 'atomic-notes-server',
+      version: 'a6a204d6468b',
+      environment: 'unknown',
+    },
+  );
+  // Explicit ATOMIC_ENVIRONMENT wins even inside a Vercel production slot.
+  assert.deepEqual(
+    resolveDeployIdentity('atomic-notes-server', {
+      VERCEL_ENV: 'production',
+      ATOMIC_ENVIRONMENT: 'staging',
     }),
     {
       service: 'atomic-notes-server',
       version: 'unknown',
-      environment: 'production',
+      environment: 'staging',
     },
   );
 });
@@ -102,4 +117,68 @@ test('buildAdminHealthReport separates liveness from DB ping and redacts error t
   assert.equal(classifyDatabaseError(timeoutErr), 'database_timeout');
   assert.equal(classifyDatabaseError(Object.assign(new Error('maxTimeMS'), { code: 50 })), 'database_timeout');
   assert.equal(classifyDatabaseError(new Error('generic')), 'database_unavailable');
+});
+
+test('pingDatabaseWithDeadline bounds cold connect, warm hang, and suppresses late pings', async () => {
+  const fakeDb = {} as Parameters<typeof pingDatabaseWithDeadline>[0] extends () => Promise<infer R> ? R : never;
+
+  // Healthy fast path receives remaining budget and resolves.
+  let seenBudget = 0;
+  await pingDatabaseWithDeadline(
+    async () => fakeDb,
+    200,
+    async (_db, remaining) => {
+      seenBudget = remaining;
+    },
+  );
+  assert.ok(seenBudget > 0 && seenBudget <= 200);
+
+  // Cold stall before acquireDb resolves rejects with TimeoutError and skips late ping.
+  let resolveLateDb!: (db: typeof fakeDb) => void;
+  let latePingCalled = false;
+  const coldStart = performance.now();
+  await assert.rejects(
+    pingDatabaseWithDeadline(
+      () => new Promise<typeof fakeDb>((resolve) => { resolveLateDb = resolve; }),
+      60,
+      async () => { latePingCalled = true; },
+    ),
+    (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
+  );
+  const coldElapsed = performance.now() - coldStart;
+  assert.ok(coldElapsed < 500, `expected bounded cold timeout, got ${coldElapsed}ms`);
+  resolveLateDb(fakeDb);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(latePingCalled, false, 'timed-out health call must not issue a late ping');
+
+  // Warm outage: acquireDb resolves immediately, ping hangs past deadline -> TimeoutError.
+  let rejectLatePing!: (err: Error) => void;
+  const warmStart = performance.now();
+  await assert.rejects(
+    pingDatabaseWithDeadline(
+      async () => fakeDb,
+      60,
+      () => new Promise<void>((_, reject) => { rejectLatePing = reject; }),
+    ),
+    (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
+  );
+  const warmElapsed = performance.now() - warmStart;
+  assert.ok(warmElapsed < 500, `expected bounded warm timeout, got ${warmElapsed}ms`);
+  // Triggering a late rejection must not cause an unhandled rejection.
+  rejectLatePing(new Error('late socket error'));
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Warm immediate failure preserves redacted database_unavailable classification via report builder.
+  const warmErrReport = await buildAdminHealthReport({
+    runPing: () => pingDatabaseWithDeadline(
+      async () => fakeDb,
+      200,
+      async () => { throw new Error('ECONNRESET secret_token_value'); },
+    ),
+    getEnvIssues: () => [],
+    env: {},
+  });
+  assert.equal(warmErrReport.db, false);
+  assert.equal(warmErrReport.dbError, 'database_unavailable');
+  assert.equal(JSON.stringify(warmErrReport).includes('secret_token_value'), false);
 });

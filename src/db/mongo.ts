@@ -15,11 +15,20 @@ const client = new MongoClient(uri, {
 client.on('commandStarted', () => { mongoCommands.started++; });
 
 let connected = false;
+let connectPromise: Promise<void> | null = null;
+let generation = 0;
+
 async function ensureConnected() {
-  if (!connected) {
-    await client.connect();
-    connected = true;
+  if (connected) return;
+  if (!connectPromise) {
+    const currentGen = generation;
+    connectPromise = client.connect().then(() => {
+      if (generation === currentGen) connected = true;
+    }).finally(() => {
+      if (generation === currentGen) connectPromise = null;
+    });
   }
+  await connectPromise;
 }
 
 export async function getDb(): Promise<Db> {
@@ -29,8 +38,10 @@ export async function getDb(): Promise<Db> {
 
 /** Release the process-owned pool for scripts and test teardown. */
 export async function closeDb(): Promise<void> {
-  await client.close();
+  generation++;
   connected = false;
+  connectPromise = null;
+  await client.close();
 }
 
 /**

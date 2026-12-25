@@ -44,8 +44,6 @@ export function resolveDeployIdentity(
     explicitEnv === 'local'
   ) {
     environment = explicitEnv;
-  } else if (env.VERCEL_ENV === 'production') {
-    environment = 'production';
   }
   return { service, version, environment };
 }
@@ -112,4 +110,41 @@ export async function buildAdminHealthReport(deps: {
 
 export async function pingDatabase(db: Db, timeoutMS = HEALTH_PING_TIMEOUT_MS): Promise<void> {
   await db.command({ ping: 1 }, { timeoutMS });
+}
+
+/**
+ * Bounds the entire database health check (cold connect/server selection + ping)
+ * under one shared deadline while preserving a single module-level MongoClient.
+ */
+export async function pingDatabaseWithDeadline(
+  acquireDb: () => Promise<Db>,
+  timeoutMS = HEALTH_PING_TIMEOUT_MS,
+  runPing: (db: Db, remainingMs: number) => Promise<void> = pingDatabase,
+): Promise<void> {
+  const safeBudget = Number.isFinite(timeoutMS) && timeoutMS > 0 ? Math.floor(timeoutMS) : HEALTH_PING_TIMEOUT_MS;
+  const deadline = performance.now() + safeBudget;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const workPromise = (async () => {
+    const db = await acquireDb();
+    if (timedOut) return;
+    const remaining = Math.max(1, Math.floor(deadline - performance.now()));
+    await runPing(db, remaining);
+  })();
+  // Swallow late rejections after the caller has already returned a timeout result.
+  workPromise.catch(() => {});
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(Object.assign(new Error('health_deadline_exceeded'), { name: 'TimeoutError' }));
+    }, safeBudget);
+  });
+
+  try {
+    await Promise.race([workPromise, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

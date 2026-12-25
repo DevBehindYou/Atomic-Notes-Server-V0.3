@@ -26,7 +26,7 @@ import { deliveryCounts } from '../lib/notificationReport.js';
 import { manageReleaseNotes, releaseCommand } from '../lib/releaseNotes.js';
 import { manageUpdatePolicy, updateCommand } from '../lib/updatePolicy.js';
 import { manageOperationalNotices, operationalNoticeCommand, PublishingPausedError } from '../lib/operationalNotices.js';
-import { buildAdminHealthReport, pingDatabase } from '../lib/serviceHealth.js';
+import { buildAdminHealthReport, pingDatabaseWithDeadline } from '../lib/serviceHealth.js';
 import { checkLogin, controllerSessionEpoch, recordLoginFailure, recordLoginSuccess, revokeControllerSessions } from '../lib/controllerLogin.js';
 
 import { campaign, campaignSchema } from '../lib/inboxCampaign.js';
@@ -156,7 +156,7 @@ admin.post('/policy-schedule', async (c) => {
 admin.get('/health', async (c) => {
   // Variable names and problems only, never values. Redacted DB errors only.
   const report = await buildAdminHealthReport({
-    runPing: async () => pingDatabase(await getDb()),
+    runPing: () => pingDatabaseWithDeadline(getDb),
     getEnvIssues,
   });
   return c.json(report);
