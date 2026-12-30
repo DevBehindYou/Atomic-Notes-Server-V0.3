@@ -1,5 +1,5 @@
 import { appendLedger } from './ledger.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fingerprintOf } from './syncFingerprint.js';
 export { fingerprintOf } from './syncFingerprint.js';
 import type { Db, ClientSession, FindOptions } from 'mongodb';
@@ -19,6 +19,9 @@ export type SyncOperation = {
   charged: number; createdAt: Date; previousStandardAt: Date | null;
   status: 'pending' | 'complete'; results: SyncResult[]; refunded: number;
   quotaRefusal?: QuotaRefusal;
+  manualRoot?: string;
+  manualPlan?: { digest: string; session: string; remaining: string[]; payer?: string };
+  manualFree?: 'no-write' | 'covered';
 };
 export const syncOperations = (db: Db) => db.collection<SyncOperation>('sync_operations');
 
@@ -101,6 +104,51 @@ export async function openSync(db: Db, userId: string, requestId: string, rows: 
   return withTransaction((session) => debitSyncInSession(db, userId, requestId, rows, mode, fingerprint, now, session));
 }
 
+/** One bounded manual sync. The first request fixes the owner, session and
+ * eligible IDs. A later batch can only consume unused IDs from that plan.
+ * Claiming IDs, booking the payer and writing a receipt are one transaction.
+ * Exact retries return the stored operation before reaching this function. */
+export async function openManualSync(db: Db, userId: string, requestId: string, rows: { id: string }[],
+  root: string, plan: string[] | undefined, sessionHash: string, willWrite: boolean) {
+  await settleAbandonedSyncs(db, userId);
+  if (willWrite && dailyGrantDue(await energyWallet(db, userId))) await energyGrantDaily(db, userId);
+  const now = new Date();
+  const fingerprint = fingerprintOf(rows, 'instant');
+  const rowIds = rows.map(r => r.id);
+  const invalid = () => httpError('manual_plan_invalid', 409);
+  return withTransaction(async session => {
+    const ops = syncOperations(db);
+    const first = root === requestId;
+    const key = operationId(userId, root);
+    const previous = first ? null : await ops.findOne({ _id: key }, { session });
+    if (first !== !!plan || (previous && (previous.status !== 'complete' ||
+        previous.createdAt.getTime() + 15 * 60000 < now.getTime()))) throw invalid();
+    const current: SyncOperation['manualPlan'] = plan ? { digest: createHash('sha256').update(JSON.stringify(plan)).digest('hex'), session: sessionHash, remaining: plan } : previous?.manualPlan;
+    if (!current || current.session !== sessionHash) throw invalid();
+    const remaining = new Set(current.remaining);
+    if (remaining.size !== current.remaining.length || !rowIds.every(id => remaining.delete(id))) throw invalid();
+    const payer = current.payer;
+    if (payer) {
+      const paid = await ops.findOne({ _id: operationId(userId, payer) }, { session });
+      if (!paid || paid.manualRoot !== root || paid.status !== 'complete' || paid.charged <= 0 ||
+          paid.refunded !== 0 || !paid.results.some(r => r.ok && !r.unchanged)) throw invalid();
+    }
+    const price = previous?.policyCost ?? Math.min(10, ENERGY.syncInstantCost);
+    let op: SyncOperation;
+    if (!payer && willWrite) {
+      op = await debitSyncInSession(db, userId, requestId, rows, 'instant', fingerprint, now, session, price, root);
+      current.payer = requestId;
+    } else {
+      op = { _id: operationId(userId, requestId), userId, fingerprint, mode: 'instant', rowIds,
+        manualRoot: root, manualFree: payer ? 'covered' : 'no-write', policyCost: price, charged: 0,
+        createdAt: now, previousStandardAt: null, status: 'pending', results: [], refunded: 0 };
+      await ops.insertOne(op, { session });
+    }
+    await ops.updateOne({ _id: key }, { $set: { manualPlan: { ...current, remaining: [...remaining] } } }, { session });
+    return op;
+  });
+}
+
 /** Shared standard interval evaluated with the caller's wallet/time. */
 export function assertSyncWindow(mode: 'standard' | 'instant', wallet: Pick<AtomicUserDoc, 'lastStandardSyncAt'>, now: Date) {
   if (mode === 'standard' && wallet.lastStandardSyncAt !== null) {
@@ -109,16 +157,16 @@ export function assertSyncWindow(mode: 'standard' | 'instant', wallet: Pick<Atom
   }
 }
 
-/** Only logout has a price admitted before this transaction. */
+/** Manual sync and logout can pin a price across batches. */
 export async function debitSyncInSession(db: Db, userId: string, requestId: string, rows: { id: string }[],
   mode: 'standard' | 'instant', fingerprint: string, now: Date, session: ClientSession,
-  admittedInstantCost?: number): Promise<SyncOperation> {
+  admittedInstantCost?: number, manualRoot?: string): Promise<SyncOperation> {
   const current = (await collections.atomicUsers(db).findOne({ _id: userId }, { session }))!;
   const charged = mode === 'instant' ? admittedInstantCost ?? ENERGY.syncInstantCost : ENERGY.syncStandardCost;
   if (!Number.isSafeInteger(charged) || charged < 1 || charged > 120) throw new Error('invalid_sync_cost');
   if (current.energy < charged) throw new EnergyError('insufficient_energy');
   const operation: SyncOperation = { _id: operationId(userId, requestId), userId, fingerprint, mode, rowIds: rows.map((row) => row.id),
-    policyCost: charged, charged, createdAt: now, previousStandardAt: current.lastStandardSyncAt, status: 'pending', results: [], refunded: 0 };
+    ...(manualRoot ? { manualRoot } : {}), policyCost: charged, charged, createdAt: now, previousStandardAt: current.lastStandardSyncAt, status: 'pending', results: [], refunded: 0 };
   await collections.atomicUsers(db).updateOne({ _id: userId }, {
     $inc: { energy: -charged }, ...(mode === 'standard' ? { $set: { lastStandardSyncAt: now } } : {}),
   }, { session });
@@ -175,7 +223,7 @@ export async function finishSync(db: Db, operation: SyncOperation) {
   const seen = (await syncOperations(db).findOne({ _id: operation._id }))!;
   if (seen.status === 'complete') return seen;
   const results = settledResults(seen);
-  if (!(seen.charged > 0 && results.every((r) => !r.ok))) {
+  if (!(seen.charged > 0 && results.every((r) => !r.ok || (!!seen.manualRoot && r.unchanged)))) {
     // No refund to make, so no transaction is needed. The filter proves no result was added since the read.
     const closed = await syncOperations(db).updateOne(
       { _id: seen._id, status: 'pending', results: { $size: seen.results.length } },
@@ -199,7 +247,7 @@ export async function finishSyncInSession(db: Db, operation: SyncOperation, sess
   if (current.status === 'complete') return current;
   const results = settledResults(current);
   let refunded = 0;
-  if (current.charged > 0 && results.every((r) => !r.ok)) {
+  if (current.charged > 0 && results.every((r) => !r.ok || (!!current.manualRoot && r.unchanged))) {
     const wallet = (await collections.atomicUsers(db).findOne({ _id: current.userId }, { session }))!;
     refunded = Math.max(0, Math.min(current.charged, wallet.energyCap - wallet.energy));
     const restoreWindow = current.mode === 'standard' && wallet.lastStandardSyncAt?.getTime() === current.createdAt.getTime();
