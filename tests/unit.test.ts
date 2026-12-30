@@ -12,7 +12,7 @@ import { registerErrorHandler } from '../src/middleware/errorHandler';
 import { requireAdmin } from '../src/middleware/adminAuth';
 import { encryptToken, decryptToken } from '../src/lib/crypto';
 import { NOTE_LIMITS, remoteNoteRowSchema } from '../src/types/noteWire';
-import { createNoteFileWith } from '../src/lib/googleDrive';
+import { createNoteFileWith, ensureLibraryFolder } from '../src/lib/googleDrive';
 import { assertProductionEnvironment, getEnvIssues } from '../src/lib/env';
 import { isDriveNotFound, isDriveRetryable, withDriveRetry } from '../src/lib/googleDrive';
 import { isInvalidGrant } from '../src/lib/googleOAuth';
@@ -193,6 +193,52 @@ test('real Server entrypoint exposes health and rejects anonymous protected call
     ['/admin/notifications', 'GET'],
   ]) assert.equal((await app.request(`/api${path}`, { method })).status, 401, path);
   assert.equal((await app.request('/api/auth/google/mobile', { method: 'POST', body: '{}' })).status, 400);
+});
+
+test('fresh v0.3 library cannot replace a matching legacy note or adopt an unmarked folder', async () => {
+  const production = 'atomic_notes_app_v03';
+  const marked = { id: 'new-root', name: 'My-Atomic-Notes-v0.3', appProperties: { atomicNotesLibrary: 'v03-production' } };
+  const old = { id: 'old-root', name: 'My-Atomic-Notes' };
+  const calls: string[] = [];
+  let matches: object[] = [];
+  let partial = {};
+  const drive = { files: {
+    async list({ q }: { q: string }) {
+      if (q.includes("name = 'My-Atomic-Notes'")) return { data: { files: [old] } };
+      if (q.includes('note.atomic')) {
+        assert.ok(q.includes("'new-root' in parents"));
+        return { data: { files: [] } };
+      }
+      assert.ok(q.includes("name = 'My-Atomic-Notes-v0.3'"));
+      assert.ok(q.includes("appProperties has { key='atomicNotesLibrary' and value='v03-production' }"));
+      return { data: { files: matches, ...partial } };
+    },
+    async create({ requestBody }: { requestBody: typeof marked & { parents?: string[] } }) {
+      calls.push(requestBody.name);
+      if (requestBody.parents) {
+        assert.deepEqual(requestBody.parents, [marked.id]);
+        return { data: { id: 'fresh-file' } };
+      }
+      assert.deepEqual(requestBody.appProperties, marked.appProperties);
+      matches = [marked];
+      return { data: { id: marked.id } };
+    },
+    async update() { assert.fail('legacy file touched'); },
+  } } as unknown as Parameters<typeof createNoteFileWith>[0];
+  assert.equal(await ensureLibraryFolder(drive, 'atomic_notes_app_staging'), old.id);
+  const folder = await ensureLibraryFolder(drive, production);
+  assert.equal(folder, marked.id);
+  assert.equal(await ensureLibraryFolder(drive, production), marked.id);
+  assert.equal((await createNoteFileWith(drive, folder, 'note.atomic', {})).id, 'fresh-file');
+  for (const ambiguous of [[old], [{ ...marked, appProperties: {} }], [marked, marked]]) {
+    matches = ambiguous;
+    await assert.rejects(ensureLibraryFolder(drive, production), /drive_library_ambiguous/);
+  }
+  matches = [];
+  for (partial of [{ incompleteSearch: true }, { nextPageToken: 'more' }]) {
+    await assert.rejects(ensureLibraryFolder(drive, production), /drive_library_ambiguous/);
+  }
+  assert.deepEqual(calls, [marked.name, 'note.atomic']);
 });
 
 test('Drive create reuses an existing file with the same name instead of leaving a second copy', async () => {
