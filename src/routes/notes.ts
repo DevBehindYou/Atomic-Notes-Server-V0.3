@@ -1,5 +1,5 @@
 import { saveNoteMetadata, saveNoteMetadataBatch, type NoteMetadataEntry } from '../lib/noteMetadata.js';
-import { finishSync, findSync, openSync, recordSyncQuotaRefusal, recordSyncResult, settleAbandonedSyncs, type SyncOperation } from '../lib/syncOperation.js';
+import { finishSync, findSync, openManualSync, openSync, recordSyncQuotaRefusal, recordSyncResult, settleAbandonedSyncs, type SyncOperation } from '../lib/syncOperation.js';
 import { currentPerf, runWithPerf, timedDrive } from '../lib/perf.js';
 import { NOTE_LIMIT } from '../lib/energy.js';
 import { createHash } from 'node:crypto';
@@ -114,6 +114,15 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     } finally { await release(); }
   });
   notesRoute.use('*', auth);
+  // IDs only, scoped to this account. Tombstones count as present so a
+  // missing-cloud repair cannot turn a remote deletion into a new note.
+  if (!browserStandard) notesRoute.post('/manual-inventory', async c => {
+    const { ids } = z.object({ ids: z.array(z.guid()).max(250) }).strict().parse(await c.req.json());
+    const db = await getDb();
+    const present = new Set((await collections.notes(db).find({ userId: c.get('userId'), _id: { $in: ids } },
+      { projection: { _id: 1 }, readPreference: 'primary' }).toArray()).map(n => n._id));
+    return c.json({ version: 1, missing: ids.filter(id => !present.has(id)) });
+  });
   // Advisory reads must precede legacy write-lock/reconciliation middleware.
   // No abandoned operation is settled, no wallet initialized, no session touched.
   notesRoute.post('/logout-attempt/recovery-status', async c => {
@@ -159,7 +168,7 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     const release = readOnly ? null : await acquireOperationLock(await getDb(), `notes:${c.get('userId')}`, 15000);
     try {
       const logoutPath = c.req.path.endsWith('/logout-attempt') || c.req.path.endsWith('/logout-attempt/abort');
-      if (!readOnly && !c.req.path.endsWith('/push') && !logoutPath) {
+      if (!readOnly && !c.req.path.endsWith('/push') && !c.req.path.endsWith('/manual-push') && !logoutPath) {
         // The lock is ours, so an operation still pending belongs to a request that died.
         await settleAbandonedSyncs(await getDb(), c.get('userId'));
       }
@@ -296,11 +305,18 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     return c.json({ ok: true, results, charged, refunded });
   }
 
-  notesRoute.post('/push', async (c) => {
+  notesRoute.on('POST', ['/push', '/manual-push'], async (c) => {
     const pushStarted = performance.now();
     const userId = c.get('userId') as string;
     const db = await getDb();
-    const { rows, requestId, mode, logoutAttemptId } = z.object({ rows: z.array(remoteNoteRowSchema).max(MAX_PUSH_ROWS), requestId: z.guid(), mode: z.enum(['standard', 'instant']).default('standard'), logoutAttemptId: z.guid().optional() }).parse(await c.req.json());
+    const manual = c.req.path.endsWith('/manual-push');
+    const { rows, requestId, mode, logoutAttemptId, manualRoot, plan } = z.object({
+      rows: z.array(remoteNoteRowSchema).max(MAX_PUSH_ROWS), requestId: z.guid(),
+      mode: z.enum(['standard', 'instant']).default('standard'), logoutAttemptId: z.guid().optional(),
+      manualRoot: z.guid().optional(), plan: z.array(z.guid()).min(1).max(1000).optional(),
+    }).parse(await c.req.json());
+    if (manual ? (browserStandard || mode !== 'instant' || logoutAttemptId || !manualRoot || !rows.length ||
+        (manualRoot === requestId) !== !!plan) : (manualRoot || plan)) return c.json({ error: 'invalid_manual_sync' }, 400);
     if (browserStandard && (mode !== 'standard' || logoutAttemptId)) return c.json({ error: 'standard_mode_required' }, 400);
     if (logoutAttemptId && (!logoutSync || mode !== 'instant')) return c.json({ error: 'logout_sync_unavailable' }, 409);
     if (!browserStandard && rows.length === 0) return c.json({ ok: true, results: [] });
@@ -313,6 +329,10 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
       ? await findLogoutBatch(db, userId, c.get('sessionToken'), logoutAttemptId, requestId, rows)
       : await findSync(db, userId, requestId, rows, mode,
         browserStandard ? { readPreference: 'primary', readConcern: 'majority' } : undefined);
+    if (recorded && (recorded.manualRoot !== manualRoot ||
+        (plan && recorded.manualPlan?.digest !== createHash('sha256').update(JSON.stringify(plan)).digest('hex')))) {
+      return c.json({ error: 'sync_request_mismatch' }, 409);
+    }
     if (recorded?.status === 'complete') return pushResponse(c, recorded);
     if (rows.length === 0) return c.json({ ok: true, results: [] });
     if (browserStandard && rows.some(row => row.enc_v !== 0)) return c.json({ error: 'protected_note' }, 403);
@@ -361,7 +381,15 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     }
 
     const { google, driveFolderId } = await getLiveGoogleTokens(db, userId);
-    const operation = recorded ?? (logoutAttemptId
+    const needsWrite = () => rows.some(row => {
+      const existing = existingOf(row);
+      return !existing || (existing.localVersion === row.base_version &&
+        (existing.deleted !== row.deleted || existing.contentHash !== noteContentHash(resolveNoteImportance(row, existing))));
+    });
+    const operation = recorded ?? (manualRoot
+      ? await openManualSync(db, userId, requestId, rows, manualRoot, plan,
+        createHash('sha256').update(c.get('sessionToken')).digest('hex'), needsWrite())
+      : logoutAttemptId
       ? await openLogoutBatch(db, userId, c.get('sessionToken'), logoutAttemptId, requestId, rows)
       : await openSync(db, userId, requestId, rows, mode));
     const decided = new Set(operation.results.map((result) => result.id));
@@ -420,6 +448,7 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
       }
       possibleWrites.push({ row: effectiveRow, existing, hash });
     }
+    if (operation.manualFree === 'no-write' && possibleWrites.length) throw httpError('manual_plan_invalid', 409);
     const verified = await mapConcurrent(needsReadback, DRIVE_CONCURRENCY, async existing => {
       try {
         const content = migrateAtomicFile(await google.getNoteFileContent(existing.driveFileId));

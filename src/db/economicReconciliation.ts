@@ -25,7 +25,7 @@ export type LedgerRecord = {
 };
 export type OperationRecord = {
   _id: unknown; mode?: unknown; rowIds?: unknown; charged?: unknown; refunded?: unknown; status?: unknown;
-  results?: unknown; createdAt?: unknown; logoutTagged?: boolean; policyCost?: unknown;
+  results?: unknown; createdAt?: unknown; logoutTagged?: boolean; policyCost?: unknown; manualRoot?: unknown; manualFree?: unknown;
 };
 export type LotRecord = { _id: unknown; amount?: unknown; remaining?: unknown; expiresAt?: unknown };
 export type ReceiptRecord = { _id: unknown; allocations?: unknown; createdAt?: unknown };
@@ -244,19 +244,24 @@ export function reconcileOwner(bundle: OwnerBundle, context: ReconcileContext, t
     } else tally.add('coin_row_provenance', 'conforming', null, row._id);
   }
 
+  const paidPlans = new Set(operations.filter(o => text(o.manualRoot) && o.mode === 'instant' &&
+    o.status === 'complete' && o.charged === syncCost(o) && o.refunded === 0).map(o => o.manualRoot));
   for (const op of operations) {
     const cost = syncCost(op);
+    const manual = op.mode === 'instant' && text(op.manualRoot);
+    const results = Array.isArray(op.results) ? op.results as unknown[] : null;
+    const delivered = results?.some(r => !!r && typeof r === 'object' && (r as Record<string, unknown>).ok === true &&
+      (!manual || (r as Record<string, unknown>).unchanged !== true)) ?? false;
     const rowCount = Array.isArray(op.rowIds) ? op.rowIds.length : null;
     if (cost === null || rowCount === null || !int(op.charged)) tally.add('sync_charge_policy', 'discrepant', 'malformed_operation', op._id);
     else if (rowCount === 0) tally.add('sync_charge_policy', op.charged === 0 ? 'conforming' : 'discrepant', op.charged === 0 ? null : 'charged_without_rows', op._id);
     else {
-      // Paid sync always debits the mode cost; an unpaid emergency logout batch is instant and charges 0.
-      const allowed = op.charged === cost || (op.logoutTagged === true && op.mode === 'instant' && op.charged === 0);
+      const included = manual && (op.manualFree === 'no-write' && !delivered ||
+        op.manualFree === 'covered' && paidPlans.has(op.manualRoot));
+      const allowed = op.charged === cost || ((included || op.logoutTagged === true) && op.mode === 'instant' && op.charged === 0);
       tally.add('sync_charge_policy', allowed ? 'conforming' : 'discrepant', allowed ? null : 'charge_not_current_policy', op._id);
     }
 
-    const results = Array.isArray(op.results) ? op.results as unknown[] : null;
-    const delivered = results?.some(r => !!r && typeof r === 'object' && (r as Record<string, unknown>).ok === true) ?? false;
     if (!int(op.refunded) || op.refunded < 0 || !int(op.charged)) tally.add('sync_refund_bounds', 'discrepant', 'malformed_operation', op._id);
     else if (op.refunded > op.charged) tally.add('sync_refund_bounds', 'discrepant', 'refund_exceeds_charge', op._id);
     else if (op.status === 'pending' && op.refunded !== 0) tally.add('sync_refund_bounds', 'discrepant', 'pending_with_refund', op._id);
