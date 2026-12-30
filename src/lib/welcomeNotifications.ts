@@ -42,7 +42,7 @@ export const WELCOME_NOTIFICATIONS: readonly WelcomeText[] = [
     type: 'new_update',
     subject: 'Welcome to the new Atomic Notes',
     description:
-      'Your notes save on this phone first and work offline. Sync sends each note to a private My-Atomic-Notes '
+      'Your notes save on this phone first and work offline. Sync sends each note to a private Atomic Notes '
       + 'folder in your own Google Drive. Turn on Encryption in Settings to seal every note before it leaves the '
       + 'phone. No AI, no ads, no trackers.',
     priority: 'normal',

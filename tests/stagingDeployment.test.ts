@@ -46,6 +46,8 @@ test('deployment source retains explicit single-function Node 22 configuration a
   assert.equal(config.buildCommand, 'npm run build');
   assert.equal(config.installCommand, 'npm ci');
   assert.equal(config.outputDirectory, 'public');
+  // Project defaults keep the staging function in Mumbai and v0.3 in Frankfurt.
+  assert.equal(config.regions, undefined);
   assert.deepEqual(Object.keys(config.functions), ['api/index.ts']);
   assert.deepEqual(config.rewrites, [{ source: '/api/(.*)', destination: '/api' }]);
   assert.deepEqual(readdirSync('api'), ['index.ts']);
