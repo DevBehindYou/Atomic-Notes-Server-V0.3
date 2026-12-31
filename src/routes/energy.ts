@@ -1,6 +1,8 @@
 import { claimReward, listRewards, redeemReward } from '../lib/rewards.js';
 import { legacyDateTimeSchema } from '../lib/legacyDateTime.js';
 import { policy } from '../lib/controllerPolicy.js';
+import { directTier, effectiveNoteLimit, CAPACITY_DAYS } from '../lib/noteCapacity.js';
+import { COIN_VALIDITY_DAYS } from '../lib/coinPolicy.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { getDb } from '../db/mongo.js';
@@ -53,17 +55,28 @@ function handleEnergyError(c: import('hono').Context, e: unknown) {
  * reading as 0), which is worse than an error, so keep this in sync with
  * energy_models.dart if either side's shape changes.
  */
-function walletToWire(w: AtomicUserDoc | null) {
+function walletToWire(w: AtomicUserDoc | null, now: Date) {
   return w
     ? {
         coins: w.coins,
         coin_expiry_enabled: w.coinLotsVersion === 1,
         energy: w.energy,
         energy_cap: w.energyCap,
-        note_limit: w.noteLimit,
+        note_limit: effectiveNoteLimit(w, now),
         last_daily_grant_at: w.lastDailyGrantAt ? w.lastDailyGrantAt.toISOString() : null,
       }
     : null;
+}
+
+// The nested wallet has a strict legacy schema. Publish optional metadata alongside it.
+function walletState(w: AtomicUserDoc | null) {
+  const now = new Date();
+  return {
+    wallet: walletToWire(w, now),
+    note_limit_expires_at: w?.noteLimitExpiresAt && w.noteLimitExpiresAt > now
+      ? w.noteLimitExpiresAt.toISOString() : null,
+    limits: limitsToWire(),
+  };
 }
 
 /** The prices and ceilings, so the App shows what the Server enforces instead of a copy that can drift. */
@@ -74,6 +87,9 @@ function limitsToWire() {
     coin_to_energy: active.energy.coinToEnergy,
     note_limit_free: NOTE_LIMIT.free,
     note_limit_ceiling: NOTE_LIMIT.ceiling,
+    note_limit_direct_targets: directTier(active.tiers) ? [200] : [],
+    note_limit_duration_days: CAPACITY_DAYS,
+    coin_validity_days: active.expiryActivation ? COIN_VALIDITY_DAYS : null,
     note_limit_tiers: active.tiers.map((t) => ({
       limit: t.limit,
       name: t.name,
@@ -110,9 +126,9 @@ energy.get('/', async (c) => {
   const wallet = await readCoinWallet(db, userId);
   const history = await energyHistory(db, userId);
   const details = wallet?.coinLotsVersion === 1 ? await coinDetails(db, userId) : null;
-  const projection = walletToWire(wallet && details?.enabled ? { ...wallet, coins: details.coins! } : wallet);
-  return c.json({ wallet: wallet && projection ? { ...projection, held_refund_energy: readHeldRefundEnergy(wallet) } : null,
-    coin_request_replay: true, coin_details: details, history: historyToWire(history), limits: limitsToWire() });
+  const state = walletState(wallet && details?.enabled ? { ...wallet, coins: details.coins! } : wallet);
+  return c.json({ ...state, wallet: wallet && state.wallet ? { ...state.wallet, held_refund_energy: readHeldRefundEnergy(wallet) } : null,
+    coin_request_replay: true, coin_details: details, history: historyToWire(history) });
 });
 
 const policyVersion = z.string().regex(/^[a-f0-9]{16}$/).optional();
@@ -127,22 +143,23 @@ energy.post('/convert', async (c) => {
     return handleEnergyError(c, e);
   }
   const wallet = await readCoinWallet(db, userId);
-  return c.json({ wallet: walletToWire(wallet), limits: limitsToWire() });
+  return c.json(walletState(wallet));
 });
 
 /**
  * POST /energy/note-limit — buys the next tier of note capacity with coins, up to the ceiling.
  * [from_limit] is the limit the App showed, which makes a repeated call harmless.
  */
-const noteLimitSchema = z.object({ from_limit: z.number().refine(Number.isInteger).nonnegative(), request_id: z.guid().optional(), policy_version: policyVersion });
+const noteLimitSchema = z.object({ from_limit: z.number().int().nonnegative(), target_limit: z.literal(200).optional(),
+  request_id: z.guid().optional(), policy_version: policyVersion });
 energy.post('/note-limit', async (c) => {
   const userId = c.get('userId') as string;
   const db = await getDb();
-  const { from_limit, request_id, policy_version } = noteLimitSchema.parse(await c.req.json());
+  const { from_limit, request_id, policy_version, target_limit } = noteLimitSchema.parse(await c.req.json());
   try {
-    await energyUpgradeNoteLimit(db, userId, from_limit, request_id, policy_version);
+    await energyUpgradeNoteLimit(db, userId, from_limit, request_id, policy_version, target_limit);
     const wallet = await readCoinWallet(db, userId);
-    return c.json({ wallet: walletToWire(wallet), limits: limitsToWire() });
+    return c.json(walletState(wallet));
   } catch (e) {
     return handleEnergyError(c, e);
   }

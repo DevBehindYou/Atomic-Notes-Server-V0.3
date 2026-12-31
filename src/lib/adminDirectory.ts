@@ -2,6 +2,7 @@ import type { ClientSession, Db, Document } from 'mongodb';
 import { z } from 'zod';
 import { atomicUserSchema, collections, type AtomicUserDoc } from '../db/collections.js';
 import { ENERGY } from './energyPolicy.js';
+import { effectiveNoteLimit } from './noteCapacity.js';
 import { httpError } from './httpError.js';
 import { escapeRegex } from './validation.js';
 import { directoryCollation } from '../db/controllerIndexes.js';
@@ -73,7 +74,7 @@ type Profile = {
   createdAt: Date;
   wallet?: Pick<
     AtomicUserDoc,
-    'username' | 'coins' | 'energy' | 'energyCap' | 'noteLimit' | 'coinLotsVersion'
+    'username' | 'coins' | 'energy' | 'energyCap' | 'noteLimit' | 'noteLimitExpiresAt' | 'coinLotsVersion'
   >;
   hasVault: boolean;
   totalNotes: number;
@@ -155,7 +156,8 @@ export async function listUsers(
       sync_7: { lastStandardSyncAt: { $gte: new Date(now.getTime() - 7 * 86400000), $lte: now } },
       grant_7: { lastDailyGrantAt: { $gte: new Date(now.getTime() - 7 * 86400000), $lte: now } },
       low_energy: { energy: { $gte: 0, $lte: 20 } },
-      upgraded: { noteLimit: { $gt: freeNoteLimit } },
+      upgraded: { noteLimit: { $gt: freeNoteLimit },
+        $or: [{ noteLimitExpiresAt: null }, { noteLimitExpiresAt: { $gt: now } }] },
     };
     if (
       filter === 'expiring_7' ||
@@ -300,6 +302,7 @@ export async function listUsers(
                   energy: 1,
                   energyCap: 1,
                   noteLimit: 1,
+                  noteLimitExpiresAt: 1,
                   coinLotsVersion: 1,
                 },
               },
@@ -366,7 +369,7 @@ export async function listUsers(
     coins: wallet?.coinLotsVersion === 1 ? spendable : (wallet?.coins ?? 0),
     energy: wallet?.energy ?? 0,
     energy_cap: wallet?.energyCap ?? ENERGY.defaultEnergyCap,
-    note_limit: wallet?.noteLimit ?? freeNoteLimit,
+    note_limit: effectiveNoteLimit(wallet, now),
     total_notes: totalNotes,
     has_vault: hasVault,
     created_at: createdAt.toISOString(),

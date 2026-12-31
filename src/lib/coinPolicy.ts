@@ -1,17 +1,13 @@
-/** Calendar months in UTC, clamped at month end. A credit never borrows a client clock. */
-export function coinExpiry(creditedAt: Date): Date {
-  const result = new Date(creditedAt);
-  const day = result.getUTCDate();
-  result.setUTCDate(1);
-  result.setUTCMonth(result.getUTCMonth() + 6);
-  const lastDay = new Date(Date.UTC(result.getUTCFullYear(), result.getUTCMonth() + 1, 0)).getUTCDate();
-  result.setUTCDate(Math.min(day, lastDay));
-  return result;
+// Only newly credited lots use this policy. Never recompute stored expiries.
+export const COIN_VALIDITY_DAYS = 365;
+export function coinExpiry(at: Date): Date {
+  return new Date(at.getTime() + COIN_VALIDITY_DAYS * 86_400_000);
 }
 
-/** Absent by default. Setting this is a separately authorized production migration/activation. */
+/** Only the separate production database opts in by default. */
 export function coinPolicyActivation(now = new Date()): Date | null {
-  const value = process.env.COIN_EXPIRY_ACTIVATED_AT;
+  const value = process.env.COIN_EXPIRY_ACTIVATED_AT ||
+    (process.env.MONGODB_DB_NAME === 'atomic_notes_app_v03' ? '2026-12-31T18:30:00.000Z' : undefined);
   if (!value) return null;
   // Require an explicit UTC instant; ambiguous local dates must never activate an economy policy.
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)

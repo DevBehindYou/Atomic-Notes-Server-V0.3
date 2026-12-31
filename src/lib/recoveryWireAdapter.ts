@@ -5,7 +5,7 @@ import { collections } from '../db/collections.js';
 import { noteWriteIntentSchema, type NoteWriteIntent } from '../db/recoveryContract.js';
 import { remoteNoteRowSchema } from '../types/noteWire.js';
 import { migrateAtomicFile } from '../types/atomicFile.js';
-import { NOTE_LIMIT } from './energy.js';
+import { effectiveNoteLimit } from './noteCapacity.js';
 import { noteContentHash } from './contentHash.js';
 import { fingerprintOf, syncOperations } from './syncOperation.js';
 import { generateNoteFileIdsWith } from './driveGeneration.js';
@@ -49,7 +49,7 @@ export async function runFreshRecoveryPush(db: Db, authenticatedOwner: string, l
     if (found.length) throw refuse(found.some(note => note.userId !== authenticatedOwner) ? 'note_id_conflict' : 'recovery_fresh_only');
     const wallet = await collections.atomicUsers(db).findOne({ _id: authenticatedOwner }, { session });
     const active = await collections.notes(db).countDocuments({ userId: authenticatedOwner, deleted: false }, { session });
-    if (active + rows.length > (wallet?.noteLimit ?? NOTE_LIMIT.free)) throw refuse('note_limit_reached');
+    if (active + rows.length > effectiveNoteLimit(wallet)) throw refuse('note_limit_reached');
   };
   let intents: NoteWriteIntent[];
   if (prior) {

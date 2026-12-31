@@ -225,7 +225,10 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
         .atomicUsers(db)
         .aggregate(
           [
-            { $group: { _id: '$noteLimit', wallets: { $sum: 1 } } },
+            { $group: { _id: { $cond: [
+              { $and: [{ $eq: [{ $type: '$noteLimitExpiresAt' }, 'date'] }, { $lte: ['$noteLimitExpiresAt', now] }] },
+              30, '$noteLimit',
+            ] }, wallets: { $sum: 1 } } },
             { $sort: { wallets: -1, _id: 1 } },
             { $limit: 10 },
           ],
