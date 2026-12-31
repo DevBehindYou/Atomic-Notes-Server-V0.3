@@ -197,7 +197,7 @@ test('real Server entrypoint exposes health and rejects anonymous protected call
 
 test('fresh v0.3 library cannot replace a matching legacy note or adopt an unmarked folder', async () => {
   const production = 'atomic_notes_app_v03';
-  const marked = { id: 'new-root', name: 'My-Atomic-Notes-v0.3', appProperties: { atomicNotesLibrary: 'v03-production' } };
+  const marked = { id: 'new-root', name: 'My-Atomic-Notes-Storage', appProperties: { atomicNotesLibrary: 'v03-production' } };
   const old = { id: 'old-root', name: 'My-Atomic-Notes' };
   const calls: string[] = [];
   let matches: object[] = [];
@@ -209,7 +209,10 @@ test('fresh v0.3 library cannot replace a matching legacy note or adopt an unmar
         assert.ok(q.includes("'new-root' in parents"));
         return { data: { files: [] } };
       }
-      assert.ok(q.includes("name = 'My-Atomic-Notes-v0.3'"));
+      assert.ok(!q.includes('name ='));
+      assert.ok(q.includes("'root' in parents"));
+      assert.ok(q.includes('trashed = false'));
+      assert.ok(q.includes("mimeType = 'application/vnd.google-apps.folder'"));
       assert.ok(q.includes("appProperties has { key='atomicNotesLibrary' and value='v03-production' }"));
       return { data: { files: matches, ...partial } };
     },
@@ -230,7 +233,9 @@ test('fresh v0.3 library cannot replace a matching legacy note or adopt an unmar
   assert.equal(folder, marked.id);
   assert.equal(await ensureLibraryFolder(drive, production), marked.id);
   assert.equal((await createNoteFileWith(drive, folder, 'note.atomic', {})).id, 'fresh-file');
-  for (const ambiguous of [[old], [{ ...marked, appProperties: {} }], [marked, marked]]) {
+  for (const ambiguous of [[old], [{ ...marked, appProperties: {} }], [marked, marked],
+    [{ ...marked, id: 'other', name: 'My-Atomic-Notes-v0.3' }, marked],
+    [{ ...marked, appProperties: { atomicNotesLibrary: 'another-library' } }]]) {
     matches = ambiguous;
     await assert.rejects(ensureLibraryFolder(drive, production), /drive_library_ambiguous/);
   }
@@ -239,6 +244,31 @@ test('fresh v0.3 library cannot replace a matching legacy note or adopt an unmar
     await assert.rejects(ensureLibraryFolder(drive, production), /drive_library_ambiguous/);
   }
   assert.deepEqual(calls, [marked.name, 'note.atomic']);
+});
+
+test('production recovery renames only the old marked default in place, keeping the folder ID', async () => {
+  const folder = { id: 'bound', name: 'My-Atomic-Notes-v0.3', appProperties: { atomicNotesLibrary: 'v03-production' } };
+  let updates = 0;
+  const drive = { files: {
+    async list() { return { data: { files: [folder] } }; },
+    async create() { assert.fail('must not split an existing library'); },
+    async update({ fileId, requestBody }: { fileId: string; requestBody: { name: string } }) {
+      assert.equal(fileId, folder.id);
+      assert.deepEqual(requestBody, { name: 'My-Atomic-Notes-Storage' });
+      updates++;
+      if (updates === 1) throw new Error('rename failed');
+      folder.name = requestBody.name;
+      return { data: folder };
+    },
+  } } as unknown as Parameters<typeof ensureLibraryFolder>[0];
+  const resolve = () => ensureLibraryFolder(drive, 'atomic_notes_app_v03');
+  await assert.rejects(resolve(), /rename failed/);
+  assert.equal(await resolve(), 'bound');
+  assert.equal(folder.name, 'My-Atomic-Notes-Storage');
+  assert.equal(await resolve(), 'bound');
+  folder.name = 'My custom folder';
+  assert.equal(await resolve(), 'bound');
+  assert.equal(updates, 2);
 });
 
 test('Drive create reuses an existing file with the same name instead of leaving a second copy', async () => {

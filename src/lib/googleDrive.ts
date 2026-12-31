@@ -2,14 +2,16 @@ import { Readable } from 'node:stream';
 import { google, drive_v3 } from 'googleapis';
 import { getTokenRefreshClient, loopbackAdapter, type GoogleTransportOverrides } from './googleOAuth.js';
 
-// Keep existing libraries on their recorded folders. New v0.3 libraries
-// must never adopt a legacy Drive directory just because its name matches.
+// Keep the original private marker stable across releases. Display names
+// can change and must never authorize adoption of another Drive folder.
 const V03_MARKER = 'atomicNotesLibrary';
 const V03_LIBRARY = 'v03-production';
+const STORAGE_NAME = 'My-Atomic-Notes-Storage';
+const ORIGINAL_STORAGE_NAME = 'My-Atomic-Notes-v0.3';
 
 export function ensureLibraryFolder(drive: drive_v3.Drive, database = process.env.MONGODB_DB_NAME) {
   if (database !== 'atomic_notes_app_v03') return findOrCreateFolder(drive, 'My-Atomic-Notes');
-  return findOrCreateFolder(drive, 'My-Atomic-Notes-v0.3', undefined, true);
+  return findOrCreateFolder(drive, STORAGE_NAME, undefined, true);
 }
 
 /** Bound on each Drive HTTP request, including a media upload or download. */
@@ -72,7 +74,7 @@ export async function findOrCreateFolder(
 ): Promise<string> {
   const q = [
     `mimeType = 'application/vnd.google-apps.folder'`,
-    `name = '${name.replace(/'/g, "\\'")}'`,
+    ...(isolated ? [] : [`name = '${name.replace(/'/g, "\\'")}'`]),
     `trashed = false`,
     parentId ? `'${parentId}' in parents` : `'root' in parents`,
     ...(isolated ? [`appProperties has { key='${V03_MARKER}' and value='${V03_LIBRARY}' }`] : []),
@@ -82,10 +84,18 @@ export async function findOrCreateFolder(
     ? 'nextPageToken,incompleteSearch,files(id,name,appProperties)' : 'files(id, name)', spaces: 'drive' });
   if (isolated && (existing.data.incompleteSearch || existing.data.nextPageToken ||
       (existing.data.files?.length ?? 0) > 1 || existing.data.files?.some(file =>
-        !file.id || file.name !== name || file.appProperties?.[V03_MARKER] !== V03_LIBRARY))) {
+      !file.id || !file.name || file.appProperties?.[V03_MARKER] !== V03_LIBRARY))) {
     throw new Error('drive_library_ambiguous');
   }
-  if (existing.data.files?.length) return existing.data.files[0].id!;
+  const folder = existing.data.files?.[0];
+  if (folder) {
+    // Only migrate the app's original default. Never move files, create a
+    // replacement on rename failure or undo a user's own choice of name.
+    if (isolated && folder.name === ORIGINAL_STORAGE_NAME) {
+      await drive.files.update({ fileId: folder.id!, requestBody: { name }, fields: 'id' });
+    }
+    return folder.id!;
+  }
 
   const created = await drive.files.create({
     requestBody: {
