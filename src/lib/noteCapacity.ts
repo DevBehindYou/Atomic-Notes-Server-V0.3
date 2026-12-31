@@ -1,8 +1,8 @@
 import { defaults, type EconomyConfiguration } from './energyPolicy.js';
 
-export const VALIDITY_DAYS = 365;
-export function annualExpiry(at: Date): Date {
-  return new Date(at.getTime() + VALIDITY_DAYS * 86_400_000);
+export const CAPACITY_DAYS = 180;
+export function capacityExpiry(at: Date): Date {
+  return new Date(at.getTime() + CAPACITY_DAYS * 86_400_000);
 }
 
 // Untimed pre-policy entitlements retain their original limit.

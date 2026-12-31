@@ -438,7 +438,7 @@ test('the welcome notifications have fixed, unique ids and point where the App c
 
 // New-policy contract tests; these are additions, not claims of a pre-existing bug fix.
 import { coinExpiry, coinPolicyActivation } from '../src/lib/coinPolicy';
-import { effectiveNoteLimit, annualExpiry } from '../src/lib/noteCapacity';
+import { effectiveNoteLimit, capacityExpiry } from '../src/lib/noteCapacity';
 test('each new credit lasts exactly 365 days including across leap years', () => {
   for (const [start, end] of [
     ['2026-08-30T23:59:59.123Z', '2027-08-30T23:59:59.123Z'],
@@ -447,17 +447,24 @@ test('each new credit lasts exactly 365 days including across leap years', () =>
   ]) assert.equal(coinExpiry(new Date(start)).toISOString(), end);
 });
 test('capacity falls back exactly at expiry without touching notes or untimed wallets', () => {
-  const end = annualExpiry(new Date('2027-12-31T12:30:00Z'));
+  const start = new Date('2027-12-31T12:30:00Z');
+  const end = capacityExpiry(start);
+  assert.equal(+end - +start, 180 * 86_400_000);
   const wallet = { noteLimit: 200, noteLimitExpiresAt: end };
   assert.equal(effectiveNoteLimit(wallet, new Date(+end - 1)), 200);
   assert.equal(effectiveNoteLimit(wallet, end), 30);
   assert.equal(effectiveNoteLimit({ noteLimit: 100 }, end), 100);
   assert.equal(effectiveNoteLimit(null), 30);
 });
-test('coin policy is inactive by default and requires an unambiguous activation instant', () => {
+test('only v0.3 production defaults to activating coin lots at the launch instant', () => {
+  const previousDb = process.env.MONGODB_DB_NAME;
   const previous = process.env.COIN_EXPIRY_ACTIVATED_AT;
   try {
     delete process.env.COIN_EXPIRY_ACTIVATED_AT;
+    process.env.MONGODB_DB_NAME = 'atomic_notes_app_v03';
+    assert.equal(coinPolicyActivation(new Date('2026-12-31T18:29:59.999Z')), null);
+    assert.equal(coinPolicyActivation(new Date('2026-12-31T18:30:00.000Z'))?.toISOString(), '2026-12-31T18:30:00.000Z');
+    process.env.MONGODB_DB_NAME = 'atomic_notes_app_staging';
     assert.equal(coinPolicyActivation(), null);
     process.env.COIN_EXPIRY_ACTIVATED_AT = '2026-10-01T00:00:00.000Z';
     assert.equal(coinPolicyActivation(new Date('2026-09-30T23:59:59.999Z')), null);
@@ -467,6 +474,8 @@ test('coin policy is inactive by default and requires an unambiguous activation 
       assert.throws(() => coinPolicyActivation(), /Invalid COIN_EXPIRY_ACTIVATED_AT/);
     }
   } finally {
+    if (previousDb === undefined) delete process.env.MONGODB_DB_NAME;
+    else process.env.MONGODB_DB_NAME = previousDb;
     if (previous === undefined) delete process.env.COIN_EXPIRY_ACTIVATED_AT;
     else process.env.COIN_EXPIRY_ACTIVATED_AT = previous;
   }

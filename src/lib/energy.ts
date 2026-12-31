@@ -1,6 +1,6 @@
 import { ENERGY, defaults, deployedEconomy } from './energyPolicy.js';
 import { policy } from './controllerPolicy.js';
-import { annualExpiry, directTier, effectiveNoteLimit } from './noteCapacity.js';
+import { capacityExpiry, directTier, effectiveNoteLimit } from './noteCapacity.js';
 import { validateOrderedHistory } from './ledgerSequence.js';
 import { appendLedger } from './ledger.js';
 import { randomUUID } from 'node:crypto';
@@ -51,7 +51,7 @@ function requireCurrentQuote(version: string | undefined, kind: 'convert' | 'cap
 
 export class EnergyError extends Error {
   readonly status = 409;
-  code: 'policy_version_changed' | 'insufficient_coins' | 'insufficient_energy' | 'energy_cap_exceeded' | 'invalid_amount' | 'note_limit_ceiling';
+  code: 'policy_version_changed' | 'insufficient_coins' | 'insufficient_energy' | 'energy_cap_exceeded' | 'invalid_amount' | 'note_limit_ceiling' | 'coin_request_id_required';
   constructor(code: EnergyError['code']) {
     super(code);
     this.code = code;
@@ -256,6 +256,10 @@ export async function energyUpgradeNoteLimit(db: Db, userId: string, fromLimit: 
       return wallet;
     }
     if (current !== fromLimit) throw new EnergyError('invalid_amount');
+    // After a reset, fromLimit alone cannot distinguish a retry from a new order.
+    if (wallet.noteLimitExpiresAt && wallet.noteLimitExpiresAt <= createdAt && !requestId) {
+      throw new EnergyError('coin_request_id_required');
+    }
 
     requireCurrentQuote(version, 'capacity');
     // A prior purchase can fall between current tiers or above the new ceiling.
@@ -266,7 +270,7 @@ export async function energyUpgradeNoteLimit(db: Db, userId: string, fromLimit: 
     const updated = await col.findOneAndUpdate(
       { _id: userId, noteLimit: wallet.noteLimit, coins: { $gte: nextTier.costCoins } },
       { $inc: { coins: -nextTier.costCoins }, $set: {
-        noteLimit: nextTier.limit, noteLimitExpiresAt: annualExpiry(createdAt),
+        noteLimit: nextTier.limit, noteLimitExpiresAt: capacityExpiry(createdAt),
       } },
       { returnDocument: 'after', session },
     );

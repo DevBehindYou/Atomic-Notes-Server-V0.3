@@ -1,5 +1,8 @@
 // Only newly credited lots use this policy. Never recompute stored expiries.
-export { annualExpiry as coinExpiry } from './noteCapacity.js';
+export const COIN_VALIDITY_DAYS = 365;
+export function coinExpiry(at: Date): Date {
+  return new Date(at.getTime() + COIN_VALIDITY_DAYS * 86_400_000);
+}
 
 /** Only the separate production database opts in by default. */
 export function coinPolicyActivation(now = new Date()): Date | null {
