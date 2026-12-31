@@ -1,6 +1,7 @@
 import { claimReward, listRewards, redeemReward } from '../lib/rewards.js';
 import { legacyDateTimeSchema } from '../lib/legacyDateTime.js';
 import { policy } from '../lib/controllerPolicy.js';
+import { directTier, effectiveNoteLimit, VALIDITY_DAYS } from '../lib/noteCapacity.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { getDb } from '../db/mongo.js';
@@ -60,7 +61,9 @@ function walletToWire(w: AtomicUserDoc | null) {
         coin_expiry_enabled: w.coinLotsVersion === 1,
         energy: w.energy,
         energy_cap: w.energyCap,
-        note_limit: w.noteLimit,
+        note_limit: effectiveNoteLimit(w),
+        note_limit_expires_at: w.noteLimitExpiresAt && w.noteLimitExpiresAt > new Date()
+          ? w.noteLimitExpiresAt.toISOString() : null,
         last_daily_grant_at: w.lastDailyGrantAt ? w.lastDailyGrantAt.toISOString() : null,
       }
     : null;
@@ -74,6 +77,9 @@ function limitsToWire() {
     coin_to_energy: active.energy.coinToEnergy,
     note_limit_free: NOTE_LIMIT.free,
     note_limit_ceiling: NOTE_LIMIT.ceiling,
+    note_limit_direct_targets: directTier(active.tiers) ? [200] : [],
+    note_limit_duration_days: VALIDITY_DAYS,
+    coin_validity_days: active.expiryActivation ? VALIDITY_DAYS : null,
     note_limit_tiers: active.tiers.map((t) => ({
       limit: t.limit,
       name: t.name,
@@ -134,13 +140,14 @@ energy.post('/convert', async (c) => {
  * POST /energy/note-limit — buys the next tier of note capacity with coins, up to the ceiling.
  * [from_limit] is the limit the App showed, which makes a repeated call harmless.
  */
-const noteLimitSchema = z.object({ from_limit: z.number().refine(Number.isInteger).nonnegative(), request_id: z.guid().optional(), policy_version: policyVersion });
+const noteLimitSchema = z.object({ from_limit: z.number().int().nonnegative(), target_limit: z.literal(200).optional(),
+  request_id: z.guid().optional(), policy_version: policyVersion });
 energy.post('/note-limit', async (c) => {
   const userId = c.get('userId') as string;
   const db = await getDb();
-  const { from_limit, request_id, policy_version } = noteLimitSchema.parse(await c.req.json());
+  const { from_limit, request_id, policy_version, target_limit } = noteLimitSchema.parse(await c.req.json());
   try {
-    await energyUpgradeNoteLimit(db, userId, from_limit, request_id, policy_version);
+    await energyUpgradeNoteLimit(db, userId, from_limit, request_id, policy_version, target_limit);
     const wallet = await readCoinWallet(db, userId);
     return c.json({ wallet: walletToWire(wallet), limits: limitsToWire() });
   } catch (e) {

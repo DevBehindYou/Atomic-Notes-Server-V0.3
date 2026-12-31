@@ -1,7 +1,7 @@
 import { saveNoteMetadata, saveNoteMetadataBatch, type NoteMetadataEntry } from '../lib/noteMetadata.js';
 import { finishSync, findSync, openManualSync, openSync, recordSyncQuotaRefusal, recordSyncResult, settleAbandonedSyncs, type SyncOperation } from '../lib/syncOperation.js';
 import { currentPerf, runWithPerf, timedDrive } from '../lib/perf.js';
-import { NOTE_LIMIT } from '../lib/energy.js';
+import { effectiveNoteLimit } from '../lib/noteCapacity.js';
 import { createHash } from 'node:crypto';
 import { admitLogoutAttempt, findLogoutBatch, openLogoutBatch, settleLogoutBatch,
   completeLogoutAttempt, abortLogoutAttempt } from '../lib/logoutAttempt.js';
@@ -361,7 +361,7 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     let availableSlots = Number.POSITIVE_INFINITY;
     if (incomingNewCount > 0) {
       const wallet = await collections.atomicUsers(db).findOne({ _id: userId }, browserPrimary);
-      const noteLimit = wallet?.noteLimit ?? NOTE_LIMIT.free;
+      const noteLimit = effectiveNoteLimit(wallet);
       const activeCount = await collections.notes(db).countDocuments({ userId, deleted: false }, browserPrimary);
       if (!resumingBrowser && activeCount + incomingNewCount - undecided.filter(freesRoom).length > noteLimit) {
         if (!browserStandard) return c.json({ error: 'note_limit_reached', limit: noteLimit }, 409);

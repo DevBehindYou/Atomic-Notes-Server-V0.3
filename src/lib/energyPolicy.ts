@@ -38,6 +38,7 @@ export const defaults = economyConfiguration.parse({
     { limit: 40, name: 'Antimatter', costCoins: 10 },
     { limit: 50, name: 'Monopole', costCoins: 20 },
     { limit: 100, name: 'Strangelet', costCoins: 30 },
+    { limit: 200, name: 'God', costCoins: 50 },
   ],
 });
 

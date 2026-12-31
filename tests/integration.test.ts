@@ -2002,7 +2002,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     const strangelet = await json(await upgrade(50));
     assert.deepEqual([strangelet.wallet.note_limit, strangelet.wallet.coins], [100, 0]);
     const capped = await upgrade(100);
-    assert.equal(capped.status, 409); assert.equal((await json(capped)).error, 'note_limit_ceiling');
+    assert.equal(capped.status, 409); assert.equal((await json(capped)).error, 'insufficient_coins');
     assert.deepEqual([(await wallet(account.id)).coins, (await wallet(account.id)).noteLimit], [0, 100]);
     const purchases = await collections.energyLedger(db)
       .find({ userId: account.id, kind: 'purchase' })
@@ -2013,13 +2013,54 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     // The Server publishes the tiers it enforces, and a pushed batch obeys the new limit.
     const state = await json(await request('/energy', 'GET', undefined, account.token));
     assert.equal(state.wallet.note_limit, 100);
-    assert.equal(state.limits.note_limit_ceiling, 100);
+    assert.equal(state.limits.note_limit_ceiling, 200);
     assert.deepEqual(
       state.limits.note_limit_tiers.map((t: any) => [t.limit, t.name, t.cost_coins]),
-      [[30, 'Tachyon', 0], [40, 'Antimatter', 10], [50, 'Monopole', 20], [100, 'Strangelet', 30]],
+      [[30, 'Tachyon', 0], [40, 'Antimatter', 10], [50, 'Monopole', 20], [100, 'Strangelet', 30], [200, 'God', 50]],
     );
     await refill(account.id);
     assert.equal((await push(Array.from({ length: 60 }, () => row()), account.token)).status, 200);
+  });
+
+  await t.test('direct God costs 50 once from every lower tier and expiry preserves over-limit edits', async () => {
+    for (const from of [30, 40, 50, 100]) {
+      const account = await user();
+      const wallets = collections.atomicUsers(db);
+      await wallets.updateOne({ _id: account.id }, { $set: {
+        coins: 60, noteLimit: from, noteLimitExpiresAt: new Date(Date.now() + 60_000),
+      } });
+      const state = async () => json(await request('/energy', 'GET', undefined, account.token));
+      const { limits } = await state();
+      assert.deepEqual(limits.note_limit_direct_targets, [200]);
+      assert.equal(limits.note_limit_duration_days, 365);
+      const buy = (body: object) => request('/energy/note-limit', 'POST', body, account.token);
+      const order = { from_limit: from, target_limit: 200, request_id: randomUUID(), policy_version: limits.policy_version };
+      const before = Date.now();
+      assert.equal((await buy(order)).status, 200);
+      const result = (await state()).wallet;
+      const expiry = Date.parse(result.note_limit_expires_at);
+      assert.ok(expiry >= before + 365 * 86400000 && expiry <= Date.now() + 365 * 86400000);
+      assert.deepEqual([result.note_limit, result.coins], [200, 10]);
+      assert.equal((await buy(order)).status, 200);
+      assert.equal((await buy({ from_limit: from, request_id: order.request_id })).status, 409);
+      assert.equal((await state()).wallet.note_limit_expires_at, result.note_limit_expires_at);
+      if (from !== 30) continue;
+      await refill(account.id);
+      const notes = Array.from({ length: 31 }, () => row());
+      assert.equal((await push(notes, account.token)).status, 200);
+      await wallets.updateOne({ _id: account.id }, { $set: { noteLimitExpiresAt: new Date(0) } });
+      const expired = (await state()).wallet;
+      assert.deepEqual([expired.note_limit, expired.note_limit_expires_at], [30, null]);
+      await buy(order);
+      assert.equal((await state()).wallet.coins, 10);
+      await refill(account.id);
+      assert.equal((await push([row()], account.token)).status, 409);
+      const edit = { ...notes[0], base_version: 1, body: 'retained after expiry' };
+      assert.equal((await push([edit], account.token)).status, 200);
+      assert.equal(await collections.notes(db).countDocuments({ userId: account.id, deleted: false }), 31);
+      const renewed = await json(await buy({ from_limit: 30, request_id: randomUUID(), policy_version: limits.policy_version }));
+      assert.deepEqual([renewed.wallet.note_limit, renewed.wallet.coins], [40, 0]);
+    }
   });
 
   await t.test('a client can neither spend nor refund energy itself', async () => {

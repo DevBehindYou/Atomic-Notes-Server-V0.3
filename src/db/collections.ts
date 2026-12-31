@@ -88,6 +88,7 @@ export const atomicUserSchema = refundCreditMetadataSchema.safeExtend({
   _id: z.guid(), // == userId
   username: z.string().default(''),
   noteLimit: z.number().refine(Number.isInteger).default(30),
+  noteLimitExpiresAt: z.date().optional(),
   historyRetentionVersion: z.literal(1).optional(),
   historySequence: z.number().refine(Number.isInteger).nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   historyRevision: z.number().refine(Number.isInteger).nonnegative().optional(),

@@ -438,13 +438,21 @@ test('the welcome notifications have fixed, unique ids and point where the App c
 
 // New-policy contract tests; these are additions, not claims of a pre-existing bug fix.
 import { coinExpiry, coinPolicyActivation } from '../src/lib/coinPolicy';
-test('coin expiry uses six UTC calendar months, clamped, retaining milliseconds', () => {
+import { effectiveNoteLimit, annualExpiry } from '../src/lib/noteCapacity';
+test('each new credit lasts exactly 365 days including across leap years', () => {
   for (const [start, end] of [
-    ['2026-08-30T23:59:59.123Z', '2027-02-28T23:59:59.123Z'],
-    ['2026-09-15T00:00:00.000Z', '2027-03-15T00:00:00.000Z'],
-    ['2027-08-31T12:34:56.789Z', '2028-02-29T12:34:56.789Z'],
-    ['2026-12-31T00:00:00.000Z', '2027-06-30T00:00:00.000Z'],
+    ['2026-08-30T23:59:59.123Z', '2027-08-30T23:59:59.123Z'],
+    ['2027-08-31T12:34:56.789Z', '2028-08-30T12:34:56.789Z'],
+    ['2028-02-29T00:00:00.000Z', '2029-02-28T00:00:00.000Z'],
   ]) assert.equal(coinExpiry(new Date(start)).toISOString(), end);
+});
+test('capacity falls back exactly at expiry without touching notes or untimed wallets', () => {
+  const end = annualExpiry(new Date('2027-12-31T12:30:00Z'));
+  const wallet = { noteLimit: 200, noteLimitExpiresAt: end };
+  assert.equal(effectiveNoteLimit(wallet, new Date(+end - 1)), 200);
+  assert.equal(effectiveNoteLimit(wallet, end), 30);
+  assert.equal(effectiveNoteLimit({ noteLimit: 100 }, end), 100);
+  assert.equal(effectiveNoteLimit(null), 30);
 });
 test('coin policy is inactive by default and requires an unambiguous activation instant', () => {
   const previous = process.env.COIN_EXPIRY_ACTIVATED_AT;

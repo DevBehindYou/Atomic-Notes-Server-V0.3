@@ -5,7 +5,7 @@ import { collections } from '../db/collections.js';
 import { noteWriteIntentSchema, type NoteWriteIntent } from '../db/recoveryContract.js';
 import { remoteNoteRowSchema } from '../types/noteWire.js';
 import { migrateAtomicFile } from '../types/atomicFile.js';
-import { NOTE_LIMIT } from './energy.js';
+import { effectiveNoteLimit } from './noteCapacity.js';
 import { noteContentHash, resolveNoteImportance } from './contentHash.js';
 import { fingerprintOf, syncOperations } from './syncOperation.js';
 import { generateNoteFileIdsWith, readNoteGenerationWith } from './driveGeneration.js';
@@ -53,7 +53,7 @@ export async function runClassifiedRecoveryPush(db: Db, authenticatedOwner: stri
     if (adds) {
       const wallet = await collections.atomicUsers(db).findOne({ _id: authenticatedOwner }, { session });
       const active = await collections.notes(db).countDocuments({ userId: authenticatedOwner, deleted: false }, { session });
-      if (active + adds - frees > (wallet?.noteLimit ?? NOTE_LIMIT.free)) throw refuse('note_limit_reached');
+      if (active + adds - frees > effectiveNoteLimit(wallet)) throw refuse('note_limit_reached');
     }
     const results = rows.flatMap((row, i) => {
       const existing = preimages[i];

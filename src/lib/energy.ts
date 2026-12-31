@@ -1,5 +1,6 @@
 import { ENERGY, defaults, deployedEconomy } from './energyPolicy.js';
 import { policy } from './controllerPolicy.js';
+import { annualExpiry, directTier, effectiveNoteLimit } from './noteCapacity.js';
 import { validateOrderedHistory } from './ledgerSequence.js';
 import { appendLedger } from './ledger.js';
 import { randomUUID } from 'node:crypto';
@@ -233,38 +234,46 @@ export async function energyConvert(db: Db, userId: string, coins: number, reque
  * safe to repeat: when the limit has already moved past it, the purchase went through and the wallet is
  * returned unchanged instead of charging a second time.
  */
-export async function energyUpgradeNoteLimit(db: Db, userId: string, fromLimit: number, requestId?: string, version?: string): Promise<AtomicUserDoc> {
+export async function energyUpgradeNoteLimit(db: Db, userId: string, fromLimit: number, requestId?: string, version?: string, target?: number): Promise<AtomicUserDoc> {
   if (!Number.isInteger(fromLimit) || fromLimit < 0) throw new EnergyError('invalid_amount');
   await getOrInitWallet(db, userId);
 
   return withTransaction(async (session) => {
     const col = collections.atomicUsers(db);
-    const fingerprint = coinFingerprint('capacity', [fromLimit]);
+    const fingerprint = coinFingerprint('capacity', target === undefined ? [fromLimit] : [fromLimit, target]);
     const replay = await replayCoinOperation(db, userId, requestId, fingerprint, session);
     if (replay) return replay;
-    const wallet = await prepareCoinWallet(db, (await col.findOne({ _id: userId }, { session }))!, session);
-    if (wallet.noteLimit > fromLimit) {
+    const createdAt = new Date();
+    const wallet = await prepareCoinWallet(db, (await col.findOne({ _id: userId }, { session }))!, session, createdAt);
+    const current = effectiveNoteLimit(wallet, createdAt);
+    const tiers = deployedEconomy().tiers;
+    const direct = directTier(tiers);
+    if (target !== undefined && (!requestId || !version || target !== direct?.limit || target <= fromLimit)) {
+      throw new EnergyError('invalid_amount');
+    }
+    if (current > fromLimit && target === undefined) {
       await recordCoinOperation(db, wallet, requestId, fingerprint, [], session);
       return wallet;
     }
-    if (wallet.noteLimit < fromLimit) throw new EnergyError('invalid_amount');
+    if (current !== fromLimit) throw new EnergyError('invalid_amount');
 
     requireCurrentQuote(version, 'capacity');
     // A prior purchase can fall between current tiers or above the new ceiling.
-    const nextTier = deployedEconomy().tiers.find(t => t.limit > wallet.noteLimit);
+    const nextTier = target === undefined ? tiers.find(t => t.limit > current) : direct;
     if (!nextTier) throw new EnergyError('note_limit_ceiling');
     if (wallet.coins < nextTier.costCoins) throw new EnergyError('insufficient_coins');
 
     const updated = await col.findOneAndUpdate(
-      { _id: userId, noteLimit: fromLimit, coins: { $gte: nextTier.costCoins } }, // re-check under the transaction
-      { $inc: { coins: -nextTier.costCoins }, $set: { noteLimit: nextTier.limit } },
+      { _id: userId, noteLimit: wallet.noteLimit, coins: { $gte: nextTier.costCoins } },
+      { $inc: { coins: -nextTier.costCoins }, $set: {
+        noteLimit: nextTier.limit, noteLimitExpiresAt: annualExpiry(createdAt),
+      } },
       { returnDocument: 'after', session },
     );
     if (!updated) throw new EnergyError('insufficient_coins');
 
     const allocations = await spendCoinLots(db, wallet, nextTier.costCoins, session);
     const ledgerId = randomUUID();
-    const createdAt = new Date();
     const evidenceId = requestId ?? ledgerId;
     await recordCoinOperation(db, updated, evidenceId, fingerprint, allocations, session, createdAt,
       { ledgerId, coinsDebited: nextTier.costCoins });
