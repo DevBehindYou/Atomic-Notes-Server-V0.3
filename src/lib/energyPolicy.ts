@@ -1,5 +1,14 @@
 import { z } from 'zod';
 
+/** Production days begin at midnight UTC. Null means already claimed.
+ * Zero means this opening consumes the window at full capacity. */
+export function openingGrant(wallet: { lastDailyGrantAt: Date | null, energy: number, energyCap: number }, now: Date) {
+  const window = ENERGY.dailyGrantWindowMs;
+  const last = wallet.lastDailyGrantAt;
+  if (last && Math.floor(last.getTime() / window) >= Math.floor(now.getTime() / window)) return null;
+  return Math.max(0, Math.min(ENERGY.dailyGrant, wallet.energyCap - wallet.energy));
+}
+
 export const stagingDailyGrantVariable = 'ATOMIC_STAGING_DAILY_ENERGY_GRANT';
 export const stagingPolicyVariable = 'ATOMIC_STAGING_ECONOMY_POLICY';
 const amount = z.number().int().min(1).max(120);

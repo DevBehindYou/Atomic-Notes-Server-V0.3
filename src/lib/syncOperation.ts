@@ -5,7 +5,7 @@ export { fingerprintOf } from './syncFingerprint.js';
 import type { Db, ClientSession, FindOptions } from 'mongodb';
 import { collections, type AtomicUserDoc } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
-import { ENERGY, EnergyError, dailyGrantDue, energyGrantDaily, energyWallet } from './energy.js';
+import { ENERGY, EnergyError, energyWallet } from './energy.js';
 import { httpError } from './httpError.js';
 
 /** [unchanged]: the note already held exactly this content, so nothing was written to Drive. */
@@ -82,12 +82,7 @@ export async function beginSync(db: Db, userId: string, requestId: string, rows:
 /** [beginSync] for a caller that already looked the request up and found nothing. */
 export async function openSync(db: Db, userId: string, requestId: string, rows: { id: string }[], mode: 'standard' | 'instant') {
   await settleAbandonedSyncs(db, userId);
-  // One wallet read on the usual path. The daily grant is a transaction, so run it only when it is due.
-  let wallet = await energyWallet(db, userId);
-  if (dailyGrantDue(wallet)) {
-    await energyGrantDaily(db, userId);
-    wallet = await energyWallet(db, userId);
-  }
+  const wallet = await energyWallet(db, userId);
   const fingerprint = fingerprintOf(rows, mode);
   const now = new Date();
   // A standard sync may start once per interval, by the Server's clock. Nothing is recorded or charged when it
@@ -111,7 +106,7 @@ export async function openSync(db: Db, userId: string, requestId: string, rows: 
 export async function openManualSync(db: Db, userId: string, requestId: string, rows: { id: string }[],
   root: string, plan: string[] | undefined, sessionHash: string, willWrite: boolean) {
   await settleAbandonedSyncs(db, userId);
-  if (willWrite && dailyGrantDue(await energyWallet(db, userId))) await energyGrantDaily(db, userId);
+  if (willWrite) await energyWallet(db, userId);
   const now = new Date();
   const fingerprint = fingerprintOf(rows, 'instant');
   const rowIds = rows.map(r => r.id);

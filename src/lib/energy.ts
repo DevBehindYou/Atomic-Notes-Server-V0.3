@@ -1,4 +1,4 @@
-import { ENERGY, defaults, deployedEconomy } from './energyPolicy.js';
+import { ENERGY, defaults, deployedEconomy, openingGrant } from './energyPolicy.js';
 import { policy } from './controllerPolicy.js';
 import { capacityExpiry, directTier, effectiveNoteLimit } from './noteCapacity.js';
 import { validateOrderedHistory } from './ledgerSequence.js';
@@ -105,18 +105,6 @@ export async function initWalletInSession(db: Db, userId: string, session: impor
 /** The wallet, created with its welcome gift if missing. One read when it already exists. */
 export const energyWallet = getOrInitWallet;
 
-/**
- * Whole grant intervals owed: 1 for a wallet that never had a grant, else one per full configured interval since the
- * last scheduled grant. 0 means the next grant is not due yet.
- */
-export function dailyGrantDays(wallet: Pick<AtomicUserDoc, 'lastDailyGrantAt'>, now = new Date()): number {
-  if (wallet.lastDailyGrantAt === null) return 1;
-  return Math.max(0, Math.floor((now.getTime() - wallet.lastDailyGrantAt.getTime()) / ENERGY.dailyGrantWindowMs));
-}
-
-/** True when at least one daily grant is owed. */
-export const dailyGrantDue = (wallet: AtomicUserDoc, now = new Date()) => dailyGrantDays(wallet, now) > 0;
-
 /** energy_ensure — idempotent wallet init. Safe to call as often as needed. */
 export async function energyEnsure(db: Db, userId: string): Promise<void> {
   await getOrInitWallet(db, userId);
@@ -142,39 +130,27 @@ async function writeLedger(
     { _id: randomUUID(), createdAt: new Date(), ...entry }, wallet);
 }
 
-/**
- * Apply the configured daily grant on the Server clock up to the wallet's energy cap.
- *
- * Every wallet has a fixed daily grant time: the first grant starts it, and each later grant moves it forward by
- * whole grant intervals only. So opening the App later in the day never pushes tomorrow's grant back, and days the App was
- * not opened are paid on the next open (still stopped by the cap). A silent no-op when nothing is owed, matching
- * the App's fire-and-forget call on every launch and sync.
- */
-export async function energyGrantDaily(db: Db, userId: string): Promise<void> {
-  await getOrInitWallet(db, userId);
-  await withTransaction(async (session) => {
+/** Only an explicit foreground open can claim. A full wallet uses the day
+ * without creating a ledger credit. Return only the committed increment. */
+export async function energyGrantDaily(db: Db, userId: string) {
+  const now = new Date();
+  if (openingGrant(await getOrInitWallet(db, userId), now) === null) return null;
+  return withTransaction(async (session) => {
     const col = collections.atomicUsers(db);
-    const now = new Date();
 
     const wallet = await col.findOne({ _id: userId }, { session });
-    if (!wallet) return;
-    const days = dailyGrantDays(wallet, now);
-    if (days === 0) return;
-
-    const scheduledAt = wallet.lastDailyGrantAt === null
-      ? now
-      : new Date(wallet.lastDailyGrantAt.getTime() + days * ENERGY.dailyGrantWindowMs);
-    const actualDelta = Math.max(0, Math.min(days * ENERGY.dailyGrant, wallet.energyCap - wallet.energy));
+    const actualDelta = wallet && openingGrant(wallet, now);
+    if (!wallet || actualDelta === null) return null;
 
     // The filter repeats what was read, so a concurrent grant (two devices opening at once) can't double-apply:
     // MongoDB detects the write conflict between the two transactions either way, and the retry then finds
     // nothing owed. This keeps the guard explicit rather than relying only on that.
     const updated = await col.findOneAndUpdate(
       { _id: userId, lastDailyGrantAt: wallet.lastDailyGrantAt },
-      { $inc: { energy: actualDelta }, $set: { lastDailyGrantAt: scheduledAt } },
+      { $inc: { energy: actualDelta }, $set: { lastDailyGrantAt: now } },
       { returnDocument: 'after', session },
     );
-    if (!updated || actualDelta === 0) return;
+    if (!updated || actualDelta === 0) return null;
 
     await writeLedger(db, session, {
       userId,
@@ -183,8 +159,9 @@ export async function energyGrantDaily(db: Db, userId: string): Promise<void> {
       energyDelta: actualDelta,
       resultingCoins: updated.coins,
       resultingEnergy: updated.energy,
-      note: days > 1 ? `Daily energy grant (${days} ${ENERGY.dailyGrantWindowMs === 86_400_000 ? 'days' : 'intervals'})` : 'Daily energy grant',
+      note: 'Daily energy grant',
     }, updated);
+    return { added: actualDelta, energy: updated.energy, cap: updated.energyCap };
   });
 }
 

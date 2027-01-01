@@ -3,7 +3,7 @@ import type { ClientSession, Db } from 'mongodb';
 import { z } from 'zod';
 import { collections, type SessionDoc } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
-import { dailyGrantDue, ENERGY, energyGrantDaily, energyWallet } from './energy.js';
+import { ENERGY, energyWallet } from './energy.js';
 import { debitSyncInSession, finishSyncInSession, syncOperations, type SyncOperation } from './syncOperation.js';
 import { logoutAttemptSchema, logoutBatchSchema, logoutBatchFingerprint, logoutReceiptsComplete,
   LOGOUT_BOUNDS, logoutInstantCost, selectLogoutFunding, type LogoutAttempt } from './logoutContract.js';
@@ -50,17 +50,16 @@ export async function admitLogoutAttempt(db: Db, user: unknown, rawToken: string
   input: unknown, afterWrites?: () => Promise<void>) {
   const ctx = identity(user, rawToken, attempt);
   const batches = z.array(logoutBatchSchema).min(1).max(LOGOUT_BOUNDS.batches).parse(input);
-  // Reject duplicate identities before preflight can initialize/grant a wallet.
+  // Reject duplicate identities before preflight can initialize a wallet.
   logoutAttemptSchema.parse({ _id: ctx.id, format: 1, userId: ctx.userId, attemptId: ctx.attemptId,
     sessionHash: ctx.sessionHash, funding: 'paid', batches, state: 'prepared', createdAt: new Date(0), updatedAt: new Date(0) });
   const prior = await logoutAttempts(db).findOne({ _id: ctx.id });
   if (!prior) {
-    // Authentication before independent existing-policy daily-grant preflight.
+    // Authenticate before initializing a missing wallet.
     const live = await boundSessions(db).findOne({ _id: ctx.sessionHash, userId: ctx.userId, revoked: false, expiresAt: { $gt: new Date() } });
     if (!live || live.logoutAttemptId) throw denied('logout_attempt_active');
     if (await syncOperations(db).findOne({ userId: ctx.userId, status: 'pending' })) throw denied('logout_reconciliation_required');
-    const wallet = await energyWallet(db, ctx.userId);
-    if (dailyGrantDue(wallet)) await energyGrantDaily(db, ctx.userId);
+    await energyWallet(db, ctx.userId);
   }
   return withTransaction(async session => {
     const seen = await liveSession(db, ctx, session, false);
