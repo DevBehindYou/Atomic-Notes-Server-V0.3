@@ -2058,6 +2058,119 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     assert.equal((await push(Array.from({ length: 60 }, () => row()), account.token)).status, 200);
   });
 
+  await t.test('automatic conversion is opt-in and spends one coin per settled downward crossing', async () => {
+    const a = await user();
+    const state = async () => json(await request('/energy','GET',undefined,a.token));
+    const {limits, auto_convert} = await state();
+    assert.equal(auto_convert.threshold,null);
+    const set = (threshold: number | null, revision: string | null = null) => request('/energy/auto-convert',
+      'POST',{ threshold, revision, policy_version:limits.policy_version }, a.token);
+    const setBalance = (energy: number) => collections.atomicUsers(db).updateOne({_id:a.id},{$set:{energy}});
+    const debit = async () => {
+      const item = remoteNoteRowSchema.parse(row());
+      return beginSync(db,a.id,randomUUID(),[item],'instant');
+    };
+    const close = async (op: Awaited<ReturnType<typeof debit>>, ok = true) => {
+      await recordSyncResult(db,op,{id:op.rowIds[0],ok});
+      await finishSync(db,op);
+      await finishSync(db,op);
+    };
+    const expectWallet = async (energy: number, coins: number) => {
+      const w = (await state()).wallet;
+      assert.deepEqual([w.energy,w.coins],[energy,coins]);
+    };
+    await setBalance(60);
+    await close(await debit());
+    await expectWallet(50,5);
+    for (const value of [40,41.5,81]) assert.ok((await set(value)).status >= 400);
+    assert.equal((await set(60)).status,200);
+    assert.equal((await set(70)).status,409);
+    await close(await debit()); // Already low, no crossing.
+    await expectWallet(40,5);
+    await setBalance(70);
+    await close(await debit());
+    await expectWallet(60,5); // Exactly equal is not below.
+    await close(await debit(),false);
+    await expectWallet(60,5); // Full refund.
+    await close(await debit());
+    await expectWallet(90,4);
+    await close(await debit());
+    await expectWallet(80,4);
+    await setBalance(61);
+    await close(await debit());
+    await expectWallet(91,3);
+    await setBalance(60);
+    const pending = await debit();
+    const rev = (await state()).auto_convert.revision;
+    assert.equal((await set(null,rev)).status,200);
+    await close(pending);
+    await expectWallet(50,3);
+    assert.equal((await state()).auto_convert.threshold,null);
+    assert.equal((await set(41, (await state()).auto_convert.revision)).status,200);
+    await collections.atomicUsers(db).updateOne({_id:a.id},{$set:{energy:41,coins:0}});
+    await close(await debit());
+    await expectWallet(31,0);
+    assert.equal(await collections.energyLedger(db).countDocuments({userId:a.id,kind:'convert'}),2);
+  });
+
+  await t.test('direct prices, single charge, existing quotas and uniform 25-note expiry', async () => {
+    const wallets = collections.atomicUsers(db);
+    const existing = await user(), oldA = await user(), oldM = await user();
+    const expiry = new Date(Date.now() + 86400000);
+    for (const [account, limit] of [[oldA,40],[oldM,50]] as const) {
+      await wallets.updateOne({ _id: account.id }, { $set: { noteLimit:limit, noteLimitExpiresAt:expiry } });
+    }
+    await refill(existing.id);
+    const notes = Array.from({length:30}, () => row());
+    assert.equal((await push(notes, existing.token)).status,200);
+    const prior = process.env.ATOMIC_CAPACITY_V2_AT;
+    process.env.ATOMIC_CAPACITY_V2_AT = new Date().toISOString();
+    try {
+      const state = async (token: string) => json(await request('/energy', 'GET', undefined, token));
+      for (const [account, expected] of [[oldA,50],[oldM,75]] as const) {
+        const read = await state(account.token);
+        assert.deepEqual([read.wallet.note_limit, read.note_limit_expires_at], [expected,expiry.toISOString()]);
+      }
+      assert.equal((await state(existing.token)).wallet.note_limit,25);
+      await refill(existing.id);
+      assert.equal((await push([row()],existing.token)).status,409);
+      assert.equal((await push([{...notes[0],base_version:1,body:'still editable'}],existing.token)).status,200);
+      assert.equal(await collections.notes(db).countDocuments({userId:existing.id,deleted:false}),30);
+      const paid = [[50,10],[75,20],[100,30],[200,50]] as const;
+      for (const from of [25,50,75,100]) {
+        for (const [target,price] of paid) {
+          if (target <= from) continue;
+          const a = await user();
+          assert.equal((await state(a.token)).wallet.note_limit,25);
+          await wallets.updateOne({ _id:a.id }, { $set:{coins:60,noteLimit:from,capacityVersion:2} });
+          const { limits } = await state(a.token);
+          assert.equal(limits.note_limit_free,25);
+          assert.deepEqual(limits.note_limit_tiers.map((t: any)=>[t.limit,t.cost_coins]), [[25,0], ...paid]);
+          assert.deepEqual(limits.note_limit_direct_targets, [50,75,100,200]);
+          const buy = (body: object) => request('/energy/note-limit', 'POST',body,a.token);
+          const quote = { from_limit:from, target_limit:target, request_id:randomUUID(), policy_version:limits.policy_version };
+          for (const bad of [{target_limit:from},{target_limit:76},{policy_version:'ffffffffffffffff'},{request_id:undefined}]) {
+            assert.ok((await buy({...quote,...bad})).status >= 400);
+          }
+          const before = Date.now();
+          assert.equal((await buy(quote)).status,200);
+          const first = await state(a.token);
+          const ends = Date.parse(first.note_limit_expires_at);
+          assert.ok(ends >= before+180*86400000 && ends <= Date.now()+180*86400000);
+          assert.equal((await buy(quote)).status,200);
+          const again = await state(a.token);
+          assert.deepEqual([again.wallet.note_limit,again.wallet.coins,again.note_limit_expires_at],
+            [target,60-price,first.note_limit_expires_at]);
+          await wallets.updateOne({ _id:a.id },{ $set:{ noteLimitExpiresAt:new Date(0) } });
+          assert.equal((await state(a.token)).wallet.note_limit,25);
+        }
+      }
+    } finally {
+      if (prior === undefined) delete process.env.ATOMIC_CAPACITY_V2_AT;
+      else process.env.ATOMIC_CAPACITY_V2_AT = prior;
+    }
+  });
+
   await t.test('direct God costs 50 once from every lower tier and expiry preserves over-limit edits', async () => {
     for (const from of [30, 40, 50, 100]) {
       const account = await user();
@@ -2067,7 +2180,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
       } });
       const state = async () => json(await request('/energy', 'GET', undefined, account.token));
       const { limits } = await state();
-      assert.deepEqual(limits.note_limit_direct_targets, [200]);
+      assert.deepEqual(limits.note_limit_direct_targets, [40, 50, 100, 200]);
       assert.equal(limits.note_limit_duration_days, 180);
       const buy = (body: object) => request('/energy/note-limit', 'POST', body, account.token);
       const order = { from_limit: from, target_limit: 200, request_id: randomUUID(), policy_version: limits.policy_version };

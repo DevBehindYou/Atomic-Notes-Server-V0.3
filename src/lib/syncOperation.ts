@@ -5,7 +5,7 @@ export { fingerprintOf } from './syncFingerprint.js';
 import type { Db, ClientSession, FindOptions } from 'mongodb';
 import { collections, type AtomicUserDoc } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
-import { ENERGY, EnergyError, energyWallet } from './energy.js';
+import { ENERGY, EnergyError, energyWallet, convertOnCrossing } from './energy.js';
 import { httpError } from './httpError.js';
 
 /** [unchanged]: the note already held exactly this content, so nothing was written to Drive. */
@@ -20,6 +20,7 @@ export type SyncOperation = {
   status: 'pending' | 'complete'; results: SyncResult[]; refunded: number;
   quotaRefusal?: QuotaRefusal;
   manualRoot?: string;
+  autoConvertRevision?: string;
   manualPlan?: { digest: string; session: string; remaining: string[]; payer?: string };
   manualFree?: 'no-write' | 'covered';
 };
@@ -161,6 +162,9 @@ export async function debitSyncInSession(db: Db, userId: string, requestId: stri
   if (!Number.isSafeInteger(charged) || charged < 1 || charged > 120) throw new Error('invalid_sync_cost');
   if (current.energy < charged) throw new EnergyError('insufficient_energy');
   const operation: SyncOperation = { _id: operationId(userId, requestId), userId, fingerprint, mode, rowIds: rows.map((row) => row.id),
+    ...(current.autoConvertRevision && current.autoConvertThreshold &&
+      current.energy >= current.autoConvertThreshold && current.energy - charged < current.autoConvertThreshold
+      ? { autoConvertRevision: current.autoConvertRevision } : {}),
     ...(manualRoot ? { manualRoot } : {}), policyCost: charged, charged, createdAt: now, previousStandardAt: current.lastStandardSyncAt, status: 'pending', results: [], refunded: 0 };
   await collections.atomicUsers(db).updateOne({ _id: userId }, {
     $inc: { energy: -charged }, ...(mode === 'standard' ? { $set: { lastStandardSyncAt: now } } : {}),
@@ -218,7 +222,7 @@ export async function finishSync(db: Db, operation: SyncOperation) {
   const seen = (await syncOperations(db).findOne({ _id: operation._id }))!;
   if (seen.status === 'complete') return seen;
   const results = settledResults(seen);
-  if (!(seen.charged > 0 && results.every((r) => !r.ok || (!!seen.manualRoot && r.unchanged)))) {
+  if (!seen.autoConvertRevision && !(seen.charged > 0 && results.every((r) => !r.ok || (!!seen.manualRoot && r.unchanged)))) {
     // No refund to make, so no transaction is needed. The filter proves no result was added since the read.
     const closed = await syncOperations(db).updateOne(
       { _id: seen._id, status: 'pending', results: { $size: seen.results.length } },
@@ -258,6 +262,10 @@ export async function finishSyncInSession(db: Db, operation: SyncOperation, sess
         coinsDelta: 0, energyDelta: refunded, resultingCoins: wallet.coins, resultingEnergy: wallet.energy + refunded,
         note: 'Refund: sync failed before any note succeeded', createdAt: new Date() }, wallet);
     }
+  }
+  if (current.autoConvertRevision && current.charged > 0 && refunded === 0 &&
+      results.some(r => r.ok && !r.unchanged)) {
+    await convertOnCrossing(db, session, current.userId, current.autoConvertRevision);
   }
   await syncOperations(db).updateOne({ _id: current._id }, { $set: { results, refunded, status: 'complete' } }, { session });
   return { ...current, results, refunded, status: 'complete' as const };

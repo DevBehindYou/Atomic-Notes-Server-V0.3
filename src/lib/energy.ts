@@ -1,6 +1,6 @@
 import { ENERGY, defaults, deployedEconomy, openingGrant } from './energyPolicy.js';
 import { policy } from './controllerPolicy.js';
-import { capacityExpiry, directTier, effectiveNoteLimit } from './noteCapacity.js';
+import { capacityExpiry, effectiveNoteLimit } from './noteCapacity.js';
 import { validateOrderedHistory } from './ledgerSequence.js';
 import { appendLedger } from './ledger.js';
 import { randomUUID } from 'node:crypto';
@@ -33,7 +33,7 @@ import { coinOperationId, coinFingerprint, prepareCoinWallet, readCoinWallet, re
 export { ENERGY } from './energyPolicy.js';
 
 export const NOTE_LIMIT = {
-  free: defaults.tiers[0].limit,
+  get free() { return deployedEconomy().tiers[0].limit; },
   get ceiling() { return deployedEconomy().tiers.at(-1)!.limit; },
 };
 
@@ -180,6 +180,28 @@ export async function energyConvert(db: Db, userId: string, coins: number, reque
     const wallet = await prepareCoinWallet(db, current, session);
     requireCoinRequestId(wallet, requestId);
 
+    await convertInSession(db, wallet, coins, requestId, session);
+  });
+}
+
+/** Called only within the transaction closing a charged sync. Its status is
+ * the idempotency guard. A later settings revision cancels in-flight consent. */
+export async function convertOnCrossing(db: Db, session: import('mongodb').ClientSession,
+  userId: string, revision: string) {
+  const current = await collections.atomicUsers(db).findOne({ _id: userId }, { session });
+  if (!current || current.autoConvertRevision !== revision || !current.autoConvertThreshold ||
+      current.energy >= current.autoConvertThreshold || ENERGY.coinToEnergy !== 40 ||
+      current.energy + 40 > current.energyCap) return;
+  const wallet = await prepareCoinWallet(db, current, session);
+  if (wallet.coins < 1) return;
+  await convertInSession(db, wallet, 1, randomUUID(), session, true);
+}
+
+async function convertInSession(db: Db, wallet: AtomicUserDoc, coins: number, requestId: string | undefined,
+  session: import('mongodb').ClientSession, automatic = false) {
+    const userId = wallet._id;
+    const col = collections.atomicUsers(db);
+    const fingerprint = coinFingerprint('convert', [coins]);
     if (wallet.coins < coins) throw new EnergyError('insufficient_coins');
     const energyGain = coins * ENERGY.coinToEnergy;
     if (wallet.energy + energyGain > wallet.energyCap) throw new EnergyError('energy_cap_exceeded');
@@ -201,13 +223,12 @@ export async function energyConvert(db: Db, userId: string, coins: number, reque
       energyDelta: energyGain,
       resultingCoins: updated.coins,
       resultingEnergy: updated.energy,
-      note: `Converted ${coins} coins`,
+      note: automatic ? 'Auto-converted 1 coin' : `Converted ${coins} coins`,
     }, updated);
-  });
 }
 
 /**
- * Buys the next step of note capacity with coins. [fromLimit] is the limit the caller saw, so the call is
+ * Buys the quoted higher tier, or the next tier for legacy clients. [fromLimit] is the limit the caller saw, so the call is
  * safe to repeat: when the limit has already moved past it, the purchase went through and the wallet is
  * returned unchanged instead of charging a second time.
  */
@@ -224,7 +245,7 @@ export async function energyUpgradeNoteLimit(db: Db, userId: string, fromLimit: 
     const wallet = await prepareCoinWallet(db, (await col.findOne({ _id: userId }, { session }))!, session, createdAt);
     const current = effectiveNoteLimit(wallet, createdAt);
     const tiers = deployedEconomy().tiers;
-    const direct = directTier(tiers);
+    const direct = tiers.find(t => t.limit === target && t.costCoins > 0);
     if (target !== undefined && (!requestId || !version || target !== direct?.limit || target <= fromLimit)) {
       throw new EnergyError('invalid_amount');
     }
@@ -248,6 +269,7 @@ export async function energyUpgradeNoteLimit(db: Db, userId: string, fromLimit: 
       { _id: userId, noteLimit: wallet.noteLimit, coins: { $gte: nextTier.costCoins } },
       { $inc: { coins: -nextTier.costCoins }, $set: {
         noteLimit: nextTier.limit, noteLimitExpiresAt: capacityExpiry(createdAt),
+        ...(NOTE_LIMIT.free === 25 ? { capacityVersion: 2 as const } : {}),
       } },
       { returnDocument: 'after', session },
     );

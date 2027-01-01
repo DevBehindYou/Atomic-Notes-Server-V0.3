@@ -74,7 +74,7 @@ type Profile = {
   createdAt: Date;
   wallet?: Pick<
     AtomicUserDoc,
-    'username' | 'coins' | 'energy' | 'energyCap' | 'noteLimit' | 'noteLimitExpiresAt' | 'coinLotsVersion'
+    'username' | 'coins' | 'energy' | 'energyCap' | 'noteLimit' | 'noteLimitExpiresAt' | 'capacityVersion' | 'coinLotsVersion'
   >;
   hasVault: boolean;
   totalNotes: number;
@@ -303,6 +303,7 @@ export async function listUsers(
                   energyCap: 1,
                   noteLimit: 1,
                   noteLimitExpiresAt: 1,
+                  capacityVersion: 1,
                   coinLotsVersion: 1,
                 },
               },

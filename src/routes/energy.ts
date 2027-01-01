@@ -1,12 +1,13 @@
 import { claimReward, listRewards, redeemReward } from '../lib/rewards.js';
 import { legacyDateTimeSchema } from '../lib/legacyDateTime.js';
 import { policy } from '../lib/controllerPolicy.js';
-import { directTier, effectiveNoteLimit, CAPACITY_DAYS } from '../lib/noteCapacity.js';
+import { paidTargets, effectiveNoteLimit, CAPACITY_DAYS } from '../lib/noteCapacity.js';
 import { COIN_VALIDITY_DAYS } from '../lib/coinPolicy.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { getDb } from '../db/mongo.js';
-import { type AtomicUserDoc } from '../db/collections.js';
+import { randomUUID } from 'node:crypto';
+import { collections, type AtomicUserDoc } from '../db/collections.js';
 import { requireAuth } from '../middleware/auth.js';
 import {
   ENERGY,
@@ -75,6 +76,10 @@ function walletState(w: AtomicUserDoc | null) {
     wallet: walletToWire(w, now),
     note_limit_expires_at: w?.noteLimitExpiresAt && w.noteLimitExpiresAt > now
       ? w.noteLimitExpiresAt.toISOString() : null,
+    auto_convert: {
+      threshold: w?.autoConvertThreshold ?? null,
+      revision: w?.autoConvertRevision ?? null,
+    },
     limits: limitsToWire(),
   };
 }
@@ -87,7 +92,7 @@ function limitsToWire() {
     coin_to_energy: active.energy.coinToEnergy,
     note_limit_free: NOTE_LIMIT.free,
     note_limit_ceiling: NOTE_LIMIT.ceiling,
-    note_limit_direct_targets: directTier(active.tiers) ? [200] : [],
+    note_limit_direct_targets: paidTargets(active.tiers),
     note_limit_duration_days: CAPACITY_DAYS,
     coin_validity_days: active.expiryActivation ? COIN_VALIDITY_DAYS : null,
     note_limit_tiers: active.tiers.map((t) => ({
@@ -136,6 +141,32 @@ energy.get('/', async (c) => {
 });
 
 const policyVersion = z.string().regex(/^[a-f0-9]{16}$/).optional();
+// Compare the last settings revision to reject stale devices and delayed
+// retries. Enabling only arms future crossings, never an immediate debit.
+const autoConvertSchema = z.object({
+  threshold: z.number().int().min(41).max(80).nullable(),
+  revision: z.guid().nullable(),
+  policy_version: z.string().regex(/^[a-f0-9]{16}$/),
+}).strict();
+
+energy.post('/auto-convert', async c => {
+  const userId = c.get('userId') as string;
+  const { threshold, revision, policy_version } = autoConvertSchema.parse(await c.req.json());
+  const db = await getDb();
+  const enabling = threshold !== null;
+  if (enabling && (policy().version !== policy_version || ENERGY.coinToEnergy !== 40)) {
+    return c.json({ error: 'policy_version_changed' }, 409);
+  }
+  const wallet = await collections.atomicUsers(db).findOneAndUpdate({
+    _id: userId, autoConvertRevision: revision ?? { $exists: false },
+    ...(enabling ? { energyCap: { $gte: threshold + 40 } } : {}),
+  }, enabling ? { $set: { autoConvertThreshold: threshold, autoConvertRevision: randomUUID() } }
+    : { $unset: { autoConvertThreshold: '' }, $set: { autoConvertRevision: randomUUID() } },
+  { returnDocument: 'after' });
+  if (!wallet) return c.json({ error: 'settings_changed' }, 409);
+  return c.json({ saved: true });
+});
+
 const convertSchema = z.object({ coins: z.number().refine(Number.isInteger).positive().max(Number.MAX_SAFE_INTEGER), request_id: z.guid().optional(), policy_version: policyVersion });
 energy.post('/convert', async (c) => {
   const userId = c.get('userId') as string;
@@ -151,10 +182,10 @@ energy.post('/convert', async (c) => {
 });
 
 /**
- * POST /energy/note-limit — buys the next tier of note capacity with coins, up to the ceiling.
+ * POST /energy/note-limit — buys a quoted higher tier of note capacity with coins, up to the ceiling.
  * [from_limit] is the limit the App showed, which makes a repeated call harmless.
  */
-const noteLimitSchema = z.object({ from_limit: z.number().int().nonnegative(), target_limit: z.literal(200).optional(),
+const noteLimitSchema = z.object({ from_limit: z.number().int().nonnegative(), target_limit: z.number().int().positive().max(1000).optional(),
   request_id: z.guid().optional(), policy_version: policyVersion });
 energy.post('/note-limit', async (c) => {
   const userId = c.get('userId') as string;
