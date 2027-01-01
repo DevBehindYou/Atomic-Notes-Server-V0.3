@@ -116,12 +116,16 @@ function historyToWire(rows: Awaited<ReturnType<typeof energyHistory>>) {
   }));
 }
 
-/** GET /energy — wallet + recent ledger, mirroring EnergyService.refresh() in the live app. */
+energy.post('/open', async (c) => {
+  const grant = await energyGrantDaily(await getDb(), c.get('userId') as string);
+  return c.json({ grant });
+});
+
+/** GET /energy reads the wallet without claiming a foreground grant. */
 energy.get('/', async (c) => {
   const userId = c.get('userId') as string;
   const db = await getDb();
   await energyEnsure(db, userId);
-  await energyGrantDaily(db, userId);
 
   const wallet = await readCoinWallet(db, userId);
   const history = await energyHistory(db, userId);

@@ -4,7 +4,7 @@ import { collections } from '../db/collections.js';
 import { parseRecoveryIntents } from '../db/recoveryContract.js';
 import { remoteNoteRowSchema } from '../types/noteWire.js';
 import { noteContentHash, resolveNoteImportance } from './contentHash.js';
-import { energyWallet, energyGrantDaily, dailyGrantDue } from './energy.js';
+import { energyWallet } from './energy.js';
 import { assertSyncWindow, debitSyncInSession, fingerprintOf, syncOperations, finishSyncInSession, type SyncOperation } from './syncOperation.js';
 import { prepareRecoveryIntentsInSession } from './recoveryIntent.js';
 import { withRecoveryFence, type RecoveryLease } from './recoveryGate.js';
@@ -40,12 +40,10 @@ export async function beginRecoverySync(db: Db, lease: RecoveryLease, request: u
     if (previous && (previous as Operation).recoveryFormat !== 1) throw new Error('recovery_admission_legacy_operation');
     return previous;
   });
-  // Terminal replay precedes wallet grants/cooldown. It can never stage or debit.
+  // Terminal replay precedes wallet initialization and cooldown. It can never stage or debit.
   if (prior?.status === 'complete') return { operation: prior, intents: [] };
-  // Existing independent wallet initialization/daily grants are preflight only;
-  // their policy is unchanged and they are not part of the paid-intent atomicity.
-  const wallet = await energyWallet(db, lease.userId);
-  if (dailyGrantDue(wallet)) await energyGrantDaily(db, lease.userId);
+  // Initialize the wallet without consuming the foreground grant.
+  await energyWallet(db, lease.userId);
   return withRecoveryFence(db, lease, async (session) => {
     let operation = await syncOperations(db).findOne({ _id: id }, { session });
     if (operation && (operation.fingerprint !== fingerprint || (operation as Operation).recoveryFormat !== 1)) {

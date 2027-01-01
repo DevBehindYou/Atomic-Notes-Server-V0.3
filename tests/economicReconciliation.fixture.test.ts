@@ -150,6 +150,8 @@ test('reconciliation counts replay, legacy, refund and expiry cases exactly and 
     await energyEnsure(db, G);
     await withTransaction(session => initializeLedgerSequence(db, G, session));
     await energyConvert(db, G, 2, randomUUID());
+    // Simulate a foreground open. Sync no longer grants energy implicitly.
+    assert.equal((await energyGrantDaily(db, G))?.added, 20);
     for (let i = 0; i < 26; i++) await push(G, 'instant', rowsOf(1), [false]);
     assert.equal(await ledgerCount(G), 50, 'retention keeps the newest 50 rows');
     const archive = await db.collection('ledger_history_archives').findOne({ _id: G } as Document);
@@ -160,6 +162,9 @@ test('reconciliation counts replay, legacy, refund and expiry cases exactly and 
     for (const owner of [D1, D2, D3, D4]) await energyEnsure(db, owner);
     for (const owner of [D1, D2, D4]) await energyConvert(db, owner, 2, randomUUID());
     await energyConvert(db, D3, 1, randomUUID());
+    for (const owner of [D1, D2, D4]) {
+      assert.equal((await energyGrantDaily(db, owner))?.added, 20);
+    }
     await push(D1, 'instant', rowsOf(1), [true]);
     await push(D2, 'instant', rowsOf(1), [true]);
     const partial = await push(D4, 'instant', rowsOf(2), [true, false]);

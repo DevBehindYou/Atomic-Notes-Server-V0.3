@@ -6,6 +6,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { openingGrant } from '../src/lib/energyPolicy';
 import { mapConcurrent } from '../src/lib/concurrency';
 import { escapeRegex } from '../src/lib/validation';
 import { registerErrorHandler } from '../src/middleware/errorHandler';
@@ -20,6 +21,19 @@ import { httpError } from '../src/lib/httpError';
 import { SUPPORT_URL, WELCOME_NOTIFICATIONS } from '../src/lib/welcomeNotifications';
 import { retentionArguments } from '../src/db/syncRetention';
 import * as provenanceInspection from '../src/db/ledgerProvenanceInspection';
+
+test('opening earns one capped grant per UTC date, even after missed days', () => {
+  const now = new Date('2027-01-06T00:00:00Z');
+  const check = (last: string | null, energy = 5) => openingGrant({
+    lastDailyGrantAt: last === null ? null : new Date(last), energy, energyCap: 120,
+  }, now);
+  assert.equal(check(null), 20);
+  assert.equal(check('2027-01-04T13:00:00Z'), 20);
+  assert.equal(check('2027-01-05T23:59:59Z', 115), 5);
+  assert.equal(check(null, 120), 0);
+  assert.equal(check(now.toISOString()), null);
+  assert.equal(check('2027-01-07T00:00:00Z'), null);
+});
 
 test('provenance classifies only explicit references and accepts no-op receipts', () => {
   const owner = randomUUID(), at = new Date();

@@ -163,6 +163,13 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     await energyEnsure(db, id);
     return { id, token: await createSession(db, id) };
   }
+  // Paid sync fixtures model a user opening Home before uploading.
+  async function openedUser() {
+    const account = await user();
+    const opened = await request('/energy/open', 'POST', {}, account.token);
+    assert.equal(opened.status, 200);
+    return account;
+  }
   const owner = await user(), other = await user();
   // Matches Note.toRemote + _sealRemote: updated_at is omitted by the App.
   const row = (overrides = {}) => ({ id: randomUUID(), kind: 'text', title: 'Keep title', body: 'Keep body', items: [],
@@ -217,7 +224,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
 
   await t.test('transaction history returns the newest 50 deterministically without deleting financial records', async () => {
     const account = await user(), neighbour = await user();
-    // Prevent the read endpoint's legitimate daily grant from changing this fixture.
+    // Freeze grant eligibility for the fixture.
     await collections.atomicUsers(db).updateOne({ _id: account.id }, { $set: { lastDailyGrantAt: new Date() } });
     await collections.energyLedger(db).deleteMany({ userId: account.id });
     const walletBefore = await collections.atomicUsers(db).findOne({ _id: account.id });
@@ -598,34 +605,39 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     assert.equal((await collections.atomicUsers(db).findOne({ _id: walletUser.id }))!.energy, 60);
   });
 
-  await t.test('daily energy keeps its time of day, pays missed days and stops at the cap', async () => {
+  await t.test('only opening earns daily energy, skips missed days and stops at the cap', async () => {
     const HOUR = 60 * 60 * 1000, DAY = 24 * HOUR;
     const walletUser = await user();
     await energyEnsure(db, walletUser.id);
     const wallet = () => collections.atomicUsers(db).findOne({ _id: walletUser.id }).then((w) => w!);
     const set = (fields: object) => collections.atomicUsers(db).updateOne({ _id: walletUser.id }, { $set: fields });
 
-    // Not due yet: 23 hours after the last grant, nothing changes.
-    const recent = new Date(Date.now() - 23 * HOUR);
+    // Reopening within the same server day does nothing.
+    const recent = new Date();
     await set({ energy: 10, lastDailyGrantAt: recent });
     await energyGrantDaily(db, walletUser.id);
     assert.equal((await wallet()).energy, 10);
     assert.equal((await wallet()).lastDailyGrantAt!.getTime(), recent.getTime());
 
-    // Opened 3 days and 5 hours later: three grants, and the next one stays at the same time of day.
+    // A wallet refresh never collects a missed grant.
     const anchor = new Date(Date.now() - 3 * DAY - 5 * HOUR);
     await set({ energy: 0, lastDailyGrantAt: anchor });
-    await energyGrantDaily(db, walletUser.id);
+    assert.equal((await request('/energy', 'GET', undefined, walletUser.token)).status, 200);
+    assert.equal((await wallet()).energy, 0);
+    const opened = Date.now();
+    const response = await request('/energy/open', 'POST', {}, walletUser.token);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { grant: { added: 20, energy: 20, cap: 120 } });
     let w = await wallet();
-    assert.equal(w.energy, 60);
-    assert.equal(w.lastDailyGrantAt!.getTime(), anchor.getTime() + 3 * DAY);
+    assert.equal(w.energy, 20);
+    assert.ok(w.lastDailyGrantAt!.getTime() >= opened);
     const row = await collections.energyLedger(db).find({ userId: walletUser.id, kind: 'daily_grant' }).sort({ createdAt: -1 }).next();
-    assert.equal(row!.energyDelta, 60);
-    assert.equal(row!.note, 'Daily energy grant (3 days)');
+    assert.equal(row!.energyDelta, 20);
+    assert.equal(row!.note, 'Daily energy grant');
 
     // Days owed are still limited by the cap.
     await set({ energy: 110, lastDailyGrantAt: new Date(Date.now() - 2 * DAY - HOUR) });
-    await energyGrantDaily(db, walletUser.id);
+    assert.deepEqual(await energyGrantDaily(db, walletUser.id), { added: 10, energy: 120, cap: 120 });
     w = await wallet();
     assert.equal(w.energy, 120);
 
@@ -708,6 +720,9 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
         await wallets.updateOne({ _id: account.id }, {
           $set: { energy: 0, lastDailyGrantAt: new Date(Date.now() - 86_401_000) },
         });
+        const opened = await request('/energy/open', 'POST', {}, account.token);
+        assert.equal(opened.status, 200);
+        assert.deepEqual(await opened.json(), { grant: { added: amount, energy: amount, cap: 120 } });
         const response = await request('/energy', 'GET', undefined, account.token);
         assert.equal(response.status, 200);
         const state = await response.json() as {
@@ -1229,8 +1244,22 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     }
   });
 
+  await t.test('sync alone cannot earn energy or consume a future opening', async () => {
+    const account = await user();
+    assert.equal((await push([row()], account.token)).status, 409);
+    const before = await wallet(account.id);
+    assert.equal(before.energy, 0);
+    assert.equal(before.lastDailyGrantAt, null);
+    const opens = await Promise.all([1, 2].map(() => request('/energy/open', 'POST', {}, account.token)));
+    const grants = await Promise.all(opens.map(async response => (await json(response)).grant));
+    assert.equal(grants.filter(Boolean).length, 1);
+    assert.equal((await wallet(account.id)).energy, 20);
+    assert.equal((await push([row()], account.token)).status, 200);
+    assert.equal((await wallet(account.id)).energy, 15);
+  });
+
   await t.test('a finished request is replayed from its record even when quota and Google state changed', async () => {
-    const account = await user(), requestId = randomUUID(), rows = [row()];
+    const account = await openedUser(), requestId = randomUUID(), rows = [row()];
     const first = await push(rows, account.token, requestId);
     assert.equal(first.status, 200);
     const firstBody = await json(first);
@@ -1247,7 +1276,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('concurrent duplicates of one request charge and write once', async () => {
-    const account = await user(), requestId = randomUUID(), rows = [row()], before = writes;
+    const account = await openedUser(), requestId = randomUUID(), rows = [row()], before = writes;
     const [a, b] = await Promise.all([push(rows, account.token, requestId), push(rows, account.token, requestId)]);
     assert.deepEqual([a.status, b.status], [200, 200]);
     assert.deepEqual(await json(a), await json(b));
@@ -1257,7 +1286,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('a batch where every note fails is refunded once and restores the free window', async () => {
-    const account = await user(), requestId = randomUUID(), rows = [row({ title: 'FAIL' }), row({ title: 'FAIL' })];
+    const account = await openedUser(), requestId = randomUUID(), rows = [row({ title: 'FAIL' }), row({ title: 'FAIL' })];
     failTitle = 'FAIL';
     try {
       const first = await push(rows, account.token, requestId);
@@ -1280,7 +1309,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   for (const mode of ['standard', 'instant'] as const) {
     for (const room of [0, 3]) {
       await t.test(`refund receipt: ${mode} with ${room} energy room settles once and stays historical on replay`, async () => {
-        const account = await user(), requestId = randomUUID(), rows = [row()];
+        const account = await openedUser(), requestId = randomUUID(), rows = [row()];
         // Model a request that charged but died before committing a row. The
         // Controller can credit the wallet while that operation is pending.
         const operation = await beginSync(db, account.id, requestId,
@@ -1333,7 +1362,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   }
 
   await t.test('a partly successful batch keeps its charge', async () => {
-    const account = await user();
+    const account = await openedUser();
     failTitle = 'FAIL';
     try {
       const response = await push([row({ title: 'fine' }), row({ title: 'FAIL' })], account.token);
@@ -1346,7 +1375,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('version conflicts are reported per note, not overwritten, and resolve with the current version', async () => {
-    const account = await user(), note = row();
+    const account = await openedUser(), note = row();
     const created = await json(await push([note], account.token));
     assert.equal(created.results[0].version, 1);
     await refill(account.id);
@@ -1364,7 +1393,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('single-note REST writes are closed: notes are written through push, where sync is charged', async () => {
-    const account = await user(), note = row();
+    const account = await openedUser(), note = row();
     assert.equal((await push([note], account.token)).status, 200);
     const before = writes;
     for (const [path, method, body] of [['/notes', 'POST', row()], [`/notes/${note.id}`, 'PATCH', { pinned: true, base_version: 1 }]] as const) {
@@ -1377,7 +1406,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('pull pages by sequence cursor and reports deletions after the cursor', async () => {
-    const account = await user(), notes = Array.from({ length: 12 }, () => row());
+    const account = await openedUser(), notes = Array.from({ length: 12 }, () => row());
     const pushed = await push(notes, account.token);
     assert.equal(pushed.status, 200);
     // Each written row reports its sequence, consecutive within one push: the App uses this to skip its own echo.
@@ -1400,7 +1429,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('R5 recreated notes advance beyond pre-wipe versions and reject stale edits', async () => {
-    const account = await user(), note = row();
+    const account = await openedUser(), note = row();
     let version = 0;
     for (let edit = 1; edit <= 5; edit++) {
       await refill(account.id);
@@ -1435,7 +1464,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('R11 pull rejects Drive content written ahead of its metadata commit', async () => {
-    const account = await user(), note = row({ title: 'committed title' });
+    const account = await openedUser(), note = row({ title: 'committed title' });
     assert.equal((await push([note], account.token)).status, 200);
     await refill(account.id);
     let release!: () => void, entered!: () => void;
@@ -1461,7 +1490,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('R11 pull rejects persistent ciphertext mismatch without returning content or advancing a cursor', async () => {
-    const account = await user(), note = row({ enc_v: 1, payload: 'fixture-cipher-a', title: '', body: '', items: [] });
+    const account = await openedUser(), note = row({ enc_v: 1, payload: 'fixture-cipher-a', title: '', body: '', items: [] });
     assert.equal((await push([note], account.token)).status, 200);
     const metadata = (await collections.notes(db).findOne({ _id: note.id }))!;
     const committed = structuredClone(files.get(metadata.driveFileId));
@@ -1481,7 +1510,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('R11 pull rejects a different note ID even when the content fingerprint matches', async () => {
-    const account = await user(), note = row();
+    const account = await openedUser(), note = row();
     assert.equal((await push([note], account.token)).status, 200);
     const metadata = (await collections.notes(db).findOne({ _id: note.id }))!;
     const committed = structuredClone(files.get(metadata.driveFileId));
@@ -1494,7 +1523,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('pull fingerprint compatibility covers normalized checklists and legacy rows without hashes', async () => {
-    const account = await user(), note = row({ kind: 'todo', items: [{ t: 'fixture item', d: true }] });
+    const account = await openedUser(), note = row({ kind: 'todo', items: [{ t: 'fixture item', d: true }] });
     assert.equal((await push([note], account.token)).status, 200);
     const pull = async () => {
       const response = await request('/notes/pull?after=0', 'GET', undefined, account.token);
@@ -1507,7 +1536,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('concurrent creates cannot exceed the note quota', async () => {
-    const account = await user();
+    const account = await openedUser();
     await collections.atomicUsers(db).updateOne({ _id: account.id }, { $set: { noteLimit: 1 } });
     const responses = await Promise.all([push([row()], account.token), push([row()], account.token)]);
     assert.deepEqual(responses.map((r) => r.status).sort(), [200, 409]);
@@ -1515,13 +1544,13 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('concurrent vault creation returns one 201 and one 409', async () => {
-    const account = await user(), body = { verifier: 'v', kdfMemory: 65536, kdfIterations: 3, kdfParallelism: 1 };
+    const account = await openedUser(), body = { verifier: 'v', kdfMemory: 65536, kdfIterations: 3, kdfParallelism: 1 };
     const statuses = (await Promise.all([request('/vault', 'POST', body, account.token), request('/vault', 'POST', body, account.token)])).map((r) => r.status);
     assert.deepEqual(statuses.sort(), [201, 409]);
   });
 
   await t.test('operations abandoned by a dead request are settled from stored results, never guessed', async () => {
-    const account = await user();
+    const account = await openedUser();
     // 1) Nothing committed: the charge is refunded and the next request proceeds.
     const lost = [row(), row()], lostId = randomUUID();
     // The route fingerprints zod-parsed rows, so a later retry through HTTP must match these.
@@ -1563,7 +1592,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
 
   for (const failure of ['missing', 'corrupt'] as const) {
     await t.test(`R16 ${failure} live file refuses its page and a repaired file returns at the same cursor`, async () => {
-      const account = await user();
+      const account = await openedUser();
       const notes = Array.from({ length: 12 }, (_, i) => row({ title: `fixture ${i}` }));
       assert.equal((await push(notes, account.token)).status, 200);
       const metadata = await collections.notes(db).find({ userId: account.id }).sort({ syncSequence: 1 }).toArray();
@@ -1605,7 +1634,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     });
 
     await t.test(`R16 ${failure} tombstone still delivers a deletion without content`, async () => {
-      const account = await user(), note = row();
+      const account = await openedUser(), note = row();
       assert.equal((await push([note], account.token)).status, 200);
       await refill(account.id);
       assert.equal((await push([{ ...note, deleted: true, base_version: 1 }], account.token)).status, 200);
@@ -1633,7 +1662,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   }
 
   await t.test('files and folders deleted in Drive: pull refuses live omissions, push recreates them, wipe tolerates them', async () => {
-    const account = await user(), a = row({ title: 'A' }), b = row({ title: 'B' });
+    const account = await openedUser(), a = row({ title: 'A' }), b = row({ title: 'B' });
     assert.equal((await push([a, b], account.token)).status, 200);
     const meta = async (id: string) => (await collections.notes(db).findOne({ _id: id }))!;
     const oldFileOfA = (await meta(a.id)).driveFileId;
@@ -1700,9 +1729,9 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
       assert.ok(response.status < 300, `status ${response.status}`);
       return mongoCommands.started - before;
     };
-    const account = await user();
+    const account = await openedUser();
     const counts = {
-      firstPush: await commands(() => push([row()], account.token)),         // charges, grants the daily energy, creates a note
+      firstPush: await commands(() => push([row()], account.token)),         // charges and creates a note after the explicit open
       instantPush: await commands(() => push([row()], account.token, randomUUID(), 'instant')), // charges 10
       pullOneRow: await commands(() => request('/notes/pull?after=1', 'GET', undefined, account.token)),  // one note to read from Drive
       pullNothing: await commands(() => request('/notes/pull?after=99', 'GET', undefined, account.token)),
@@ -1716,7 +1745,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('a revoked Google grant answers 401 google_reauth_required; the same request resumes after sign-in without a second charge', async () => {
-    const account = await user(), first = row({ title: 'Before revoke' });
+    const account = await openedUser(), first = row({ title: 'Before revoke' });
     assert.equal((await push([first], account.token)).status, 200);
     assert.equal((await wallet(account.id)).energy, 15);
 
@@ -1746,7 +1775,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('a standard sync starts once per hour; instant sync is always open; a refused sync costs nothing', async () => {
-    const account = await user(), first = row(), second = row(), third = row(), requestId = randomUUID();
+    const account = await openedUser(), first = row(), second = row(), third = row(), requestId = randomUUID();
     const paid = await push([first], account.token, requestId);
     assert.equal(paid.status, 200); assert.equal((await json(paid)).charged, 5);
     const energy = (await wallet(account.id)).energy, before = writes;
@@ -1779,7 +1808,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('a note that already holds exactly what a push sends is not written to Drive again', async () => {
-    const account = await user(), note = row();
+    const account = await openedUser(), note = row();
     const created = await json(await push([note], account.token));
     assert.equal(created.results[0].unchanged, undefined);
     assert.ok((await collections.notes(db).findOne({ _id: note.id }))!.contentHash);
@@ -1813,7 +1842,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('a batch is written to Drive in parallel and committed in the order it was sent', async () => {
-    const account = await user(), notes = Array.from({ length: 12 }, (_, i) => row({ title: `n${i}` }));
+    const account = await openedUser(), notes = Array.from({ length: 12 }, (_, i) => row({ title: `n${i}` }));
     peakWrites = 0;
     const response = await push(notes, account.token);
     assert.equal(response.status, 200);
@@ -1825,7 +1854,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('one push carries up to 100 notes', async () => {
-    const account = await user();
+    const account = await openedUser();
     await collections.atomicUsers(db).updateOne({ _id: account.id }, { $set: { noteLimit: 100, energy: 100 } });
     assert.equal((await push(Array.from({ length: 101 }, () => row()), account.token)).status, 400);
     const response = await push(Array.from({ length: 100 }, () => row()), account.token);
@@ -1834,7 +1863,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('a batch may delete a note and add one at the limit, but a stale delete frees no room', async () => {
-    const account = await user(), a = row(), b = row(), c = row(), d = row();
+    const account = await openedUser(), a = row(), b = row(), c = row(), d = row();
     await collections.atomicUsers(db).updateOne({ _id: account.id }, { $set: { noteLimit: 2 } });
     assert.equal((await push([a, b], account.token)).status, 200);
     await refill(account.id);
@@ -1850,7 +1879,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('R12 a failed deletion cannot fund a new note and failed replay refunds only once', async () => {
-    const account = await user(), original = row(), replacement = row();
+    const account = await openedUser(), original = row(), replacement = row();
     assert.equal((await push([original], account.token)).status, 200);
     await refill(account.id);
     await collections.atomicUsers(db).updateOne({ _id: account.id }, { $set: { noteLimit: 1 } });
@@ -1874,7 +1903,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('R12 only successful deletions supply capacity in a partially failing replacement batch', async () => {
-    const account = await user(), a = row({ title: 'DELETE_FAIL' }), b = row();
+    const account = await openedUser(), a = row({ title: 'DELETE_FAIL' }), b = row();
     const initial = await push([a, b], account.token);
     assert.equal(initial.status, 200);
     const versions = new Map<string, number>((await json(initial)).results.map((r: any) => [r.id, r.version]));
@@ -1896,7 +1925,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('R12 a failed deletion cannot fund restoration of a tombstone', async () => {
-    const account = await user(), active = row(), deleted = row({ deleted: true });
+    const account = await openedUser(), active = row(), deleted = row({ deleted: true });
     assert.equal((await push([active, deleted], account.token)).status, 200);
     const tombstone = (await collections.notes(db).findOne({ _id: deleted.id }))!;
     const priorFile = structuredClone(files.get(tombstone.driveFileId));
@@ -1936,7 +1965,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
       process.env[name] = JSON.stringify(configuration);
       const active = policy();
       assert.notEqual(active.version, original.version);
-      const account = await user();
+      const account = await openedUser();
       const read = async (token: string) => json(await request('/energy', 'GET', undefined, token));
       const initial = await read(account.token);
       assert.deepEqual([initial.wallet.energy, initial.wallet.energy_cap, initial.wallet.note_limit], [7, 90, 30]);
@@ -1946,6 +1975,8 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
       const legacy = await read(prior.token);
       assert.deepEqual([legacy.wallet.note_limit, legacy.wallet.energy_cap], [200, 120]);
       await wallets.updateOne({ _id: account.id }, { $set: { noteLimit: 40, lastDailyGrantAt: new Date(Date.now() - 1801000) } });
+      assert.equal((await read(account.token)).wallet.energy, 7);
+      assert.equal((await request('/energy/open', 'POST', {}, account.token)).status, 200);
       assert.equal((await read(account.token)).wallet.energy, 14);
       const at = new Date();
       assert.throws(() => assertSyncWindow('standard', { lastStandardSyncAt: at }, new Date(+at + 599999)), /sync_cooldown/);
@@ -2156,7 +2187,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   };
 
   await t.test('R10 expired tombstone hides deletion from an old cursor and permits a stale edit to recreate it', async () => {
-    const account = await user(), note = row();
+    const account = await openedUser(), note = row();
     const created = await json(await push([note], account.token));
     const oldVersion = created.results[0].version, oldCursor = created.results[0].seq;
     await refill(account.id);
@@ -2217,7 +2248,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('R10 expired completed unchanged request can charge again without another Drive write', async () => {
-    const account = await user(), note = row();
+    const account = await openedUser(), note = row();
     const created = await json(await push([note], account.token));
     await refill(account.id);
     const rows = [{ ...note, base_version: created.results[0].version }], requestId = randomUUID();
@@ -2273,7 +2304,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   });
 
   await t.test('R10 year-old tombstone still delivers deletion and rejects stale edits, while explicit wipe preserves receipts', async () => {
-    const account = await user(), note = row();
+    const account = await openedUser(), note = row();
     const created = await json(await push([note], account.token));
     await refill(account.id);
     const requestId = randomUUID();
@@ -2331,7 +2362,7 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
   }
 
   await t.test('R10 reports raw BSON receipt size at fixed fixture batch sizes without storing note text', async () => {
-    const account = await user(), note = row();
+    const account = await openedUser(), note = row();
     await push([note], account.token);
     const receipt = (await syncOperations(db).findOne({ userId: account.id }))!;
     const tombstoneShape = { ...(await collections.notes(db).findOne({ _id: note.id }))!, deleted: true };
