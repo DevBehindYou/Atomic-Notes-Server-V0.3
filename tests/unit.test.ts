@@ -437,7 +437,34 @@ test('the welcome notifications have fixed, unique ids and point where the App c
 });
 
 // New-policy contract tests; these are additions, not claims of a pre-existing bug fix.
-import { coinExpiry, coinPolicyActivation } from '../src/lib/coinPolicy';
+import { coinExpiry, coinPolicyActivation, openingCoinLots, lotToWire } from '../src/lib/coinPolicy';
+test('opening balance retains the welcome credit time after partial conversion', () => {
+  const gift = new Date('2026-12-31T12:11:36.225Z');
+  const activated = new Date('2027-01-01T08:00:00Z');
+  const [batch] = openingCoinLots('owner', 3, activated, [
+    { createdAt: new Date(+gift + 60000), coinsDelta: -2, resultingCoins: 3 },
+    { createdAt: gift, coinsDelta: 5, resultingCoins: 5 },
+  ]);
+  assert.equal(batch.creditedAt, gift);
+  assert.equal(batch.expiresAt?.toISOString(), '2027-12-31T12:11:36.225Z');
+  assert.equal(lotToWire(batch, new Date(+batch.expiresAt! - 1)).remaining, 3);
+  assert.equal(lotToWire(batch, batch.expiresAt!).remaining, 0);
+});
+test('migration preserves each credit deadline and never renews an older remainder', () => {
+  const earlier = new Date('2026-01-01T00:00:00Z'), later = new Date('2026-12-01T00:00:00Z');
+  const now = new Date('2027-01-03T00:00:00Z');
+  const entries = [
+    { createdAt: new Date(+later + 1), coinsDelta: -4, resultingCoins: 11 },
+    { createdAt: later, coinsDelta: 10, resultingCoins: 15 },
+    { createdAt: earlier, coinsDelta: 5, resultingCoins: 5 },
+  ];
+  const lots = openingCoinLots('owner', 11, now, entries);
+  assert.deepEqual(lots.map(l => [l.remaining, l.expiresAt, lotToWire(l, now).remaining]),
+    [[10, coinExpiry(later), 10], [1, coinExpiry(earlier), 0]]);
+  assert.equal(new Set(lots.map(l => l._id)).size, 2);
+  assert.throws(() => openingCoinLots('owner', 11, now, entries.slice(0, 2)), /history_incomplete/);
+  assert.throws(() => openingCoinLots('owner', 12, now, entries), /history_inconsistent/);
+});
 import { effectiveNoteLimit, capacityExpiry } from '../src/lib/noteCapacity';
 test('each new credit lasts exactly 365 days including across leap years', () => {
   for (const [start, end] of [

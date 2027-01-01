@@ -3,7 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { ClientSession, Db } from 'mongodb';
 import { collections, type AtomicUserDoc, type CoinAllocation, type CoinLotDoc } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
-import { coinExpiry, coinPolicyActivation } from './coinPolicy.js';
+import { coinExpiry, coinPolicyActivation, lotToWire, openingCoinLots, V03_DATABASE } from './coinPolicy.js';
+export { lotToWire } from './coinPolicy.js';
 import { httpError } from './httpError.js';
 
 export function usesCoinLots(wallet: AtomicUserDoc, now = new Date()): boolean {
@@ -23,11 +24,22 @@ export async function prepareCoinWallet(
       $set: { coinLotsVersion: 1, coinPolicyActivatedAt: activatedAt },
     }, { session });
     if (wallet.coins > 0) {
-      await collections.coinLots(db).insertOne({
-        _id: `${userId}:opening`, userId, source: welcome ? 'welcome' : 'legacy',
-        creditedAt: now, expiresAt: welcome ? coinExpiry(now) : null,
-        amount: wallet.coins, remaining: wallet.coins, operationId: `${userId}:opening`,
-      }, { session });
+      const lots = collections.coinLots(db);
+      if (!welcome && db.databaseName === V03_DATABASE) {
+        // Only scalar wallets predating the v0.3 rollout need this one-time read.
+        const history = await collections.energyLedger(db).find({ userId, coinsDelta: { $ne: 0 } },
+          { session, projection: { coinsDelta: 1, resultingCoins: 1, createdAt: 1 } })
+          .sort({ createdAt: -1, historySequence: -1, _id: -1 }).limit(50).toArray();
+        await lots.insertMany(openingCoinLots(userId, wallet.coins, now, history), { session });
+      } else {
+        // Preserve the separate pre-v0.3 migration contract outside production.
+        const creditedAt = welcome ? wallet.createdAt : now;
+        await lots.insertOne({
+          _id: `${userId}:opening`, userId, source: welcome ? 'welcome' : 'legacy',
+          creditedAt, expiresAt: welcome ? coinExpiry(creditedAt) : null,
+          amount: wallet.coins, remaining: wallet.coins, operationId: `${userId}:opening`,
+        }, { session });
+      }
     }
     wallet = { ...wallet, coinLotsVersion: 1, coinPolicyActivatedAt: activatedAt };
   }
@@ -115,12 +127,6 @@ export async function readCoinWallet(db: Db, userId: string): Promise<AtomicUser
     const current = await collections.atomicUsers(db).findOne({ _id: userId }, { session });
     return current ? prepareCoinWallet(db, current, session) : null;
   });
-}
-
-export function lotToWire(lot: CoinLotDoc, now: Date) {
-  return { id: lot._id, source: lot.source, credited_at: lot.creditedAt.toISOString(),
-    expires_at: lot.expiresAt?.toISOString() ?? null, amount: lot.amount,
-    remaining: lot.expiresAt && lot.expiresAt <= now ? 0 : lot.remaining };
 }
 
 /** Paginated stable credit order, computed at one server instant. No client clock or TTL dependency. */
