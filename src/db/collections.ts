@@ -89,6 +89,10 @@ export const atomicUserSchema = refundCreditMetadataSchema.safeExtend({
   username: z.string().default(''),
   noteLimit: z.number().refine(Number.isInteger).default(30),
   noteLimitExpiresAt: z.date().optional(),
+  // Absent on legacy wallets. Never infer tier identity from 50 alone.
+  capacityVersion: z.literal(2).optional(),
+  autoConvertThreshold: z.number().int().min(41).max(80).optional(),
+  autoConvertRevision: z.guid().optional(),
   historyRetentionVersion: z.literal(1).optional(),
   historySequence: z.number().refine(Number.isInteger).nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   historyRevision: z.number().refine(Number.isInteger).nonnegative().optional(),

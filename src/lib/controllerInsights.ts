@@ -4,6 +4,7 @@ import { collections, type EnergyLedgerDoc } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
 import { httpError } from './httpError.js';
 
+import { deployedEconomy, directCapacity } from './energyPolicy.js';
 import { balanceReport } from './controllerBalanceReport.js';
 import {
   ledgerEvent, ledgerEvents, reconcileUpgrades, upgradeEvidenceLimit, upgradeLotLimit, type Upgrade,
@@ -227,7 +228,13 @@ export async function insights(db: Db, query: z.infer<typeof insightSchema>) {
           [
             { $group: { _id: { $cond: [
               { $and: [{ $eq: [{ $type: '$noteLimitExpiresAt' }, 'date'] }, { $lte: ['$noteLimitExpiresAt', now] }] },
-              30, '$noteLimit',
+              deployedEconomy().tiers[0].limit,
+              deployedEconomy() === directCapacity ? { $switch: { branches: [
+                { case: { $eq: ['$capacityVersion', 2] }, then: '$noteLimit' },
+                { case: { $eq: ['$noteLimit', 30] }, then: 25 },
+                { case: { $eq: ['$noteLimit', 40] }, then: 50 },
+                { case: { $eq: ['$noteLimit', 50] }, then: 75 },
+              ], default: '$noteLimit' } } : '$noteLimit',
             ] }, wallets: { $sum: 1 } } },
             { $sort: { wallets: -1, _id: 1 } },
             { $limit: 10 },

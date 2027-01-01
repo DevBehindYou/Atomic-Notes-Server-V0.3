@@ -32,7 +32,7 @@ export const economyConfiguration = z.object({
     costCoins: z.number().int().min(0).max(100_000),
   }).strict()).min(2).max(12).refine(tiers =>
     new Set(tiers.map(t => t.name.toLowerCase())).size === tiers.length &&
-    tiers.every((t, i) => i === 0 ? t.limit === 30 && t.costCoins === 0 :
+    tiers.every((t, i) => i === 0 ? (t.limit === 30 || t.limit === 25) && t.costCoins === 0 :
       t.limit > tiers[i - 1].limit && t.costCoins > 0)),
 }).strict();
 
@@ -51,11 +51,36 @@ export const defaults = economyConfiguration.parse({
   ],
 });
 
+// All accounts switch together, including existing free accounts. Set the
+// same immutable activation instant on every instance after clients are ready.
+export const directCapacity = economyConfiguration.parse({
+  energy: defaults.energy,
+  tiers: [
+    { limit: 25, name: 'Tachyon', costCoins: 0 },
+    { limit: 50, name: 'Antimatter', costCoins: 10 },
+    { limit: 75, name: 'Monopole', costCoins: 20 },
+    { limit: 100, name: 'Strangelet', costCoins: 30 },
+    { limit: 200, name: 'God', costCoins: 50 },
+  ],
+});
+
+export function capacityCutover(env = process.env) {
+  const value = env.ATOMIC_CAPACITY_V2_AT;
+  if (!value) return null;
+  const at = new Date(value);
+  if (!Number.isFinite(+at) || at.toISOString() !== value) throw new Error('invalid capacity activation');
+  return at;
+}
+
 let cached: { source: string; value: EconomyConfiguration } | undefined;
 export function deployedEconomy(env: NodeJS.ProcessEnv = process.env): EconomyConfiguration {
   const legacy = env[stagingDailyGrantVariable];
   const source = env[stagingPolicyVariable];
-  if (legacy === undefined && source === undefined) return defaults;
+  const activation = capacityCutover(env);
+  if (legacy === undefined && source === undefined) {
+    return activation && +activation <= Date.now() ? directCapacity : defaults;
+  }
+  if (activation) throw new Error('cannot combine capacity rollout and staging overrides');
   if (!/^atomic_notes_app_staging(?:_[a-z0-9]+)?$/.test(env.MONGODB_DB_NAME ?? '') ||
       env.GOOGLE_REDIRECT_URI !== 'https://atomic-notes-app-server-staging.vercel.app/api/auth/callback') {
     throw new Error('requires the dedicated staging database and callback');
@@ -71,6 +96,7 @@ export function deployedEconomy(env: NodeJS.ProcessEnv = process.env): EconomyCo
   try {
     if (source.length > 4096) throw new Error();
     const value = economyConfiguration.parse(JSON.parse(source));
+    if (value.tiers[0].limit !== 30) throw new Error('staging free tier must be 30');
     cached = { source, value };
     return value;
   } catch {

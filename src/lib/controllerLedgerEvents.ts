@@ -114,7 +114,7 @@ export async function reconcileUpgrades(db: Db, session: ClientSession, rows: Up
       +receipt.createdAt !== +row.createdAt || !isAmount(from) || !isAmount(to) || to <= from ||
       !isAmount(row.coinsDelta) || !isAmount(report.confirmed_coins - row.coinsDelta) ||
       (receipt.fingerprint !== coinFingerprint('capacity', [from]) &&
-        !(to === 200 && capacity.coinsDebited === 50 && receipt.fingerprint === coinFingerprint('capacity', [from, to]))) ||
+        receipt.fingerprint !== coinFingerprint('capacity', [from, to])) ||
       result.noteLimit !== to || result.coins !== row.resultingCoins || result.energy !== row.resultingEnergy ||
       !isAmount(capacity.coinsDebited) || capacity.coinsDebited !== -row.coinsDelta ||
       !allocationsMatch) {
