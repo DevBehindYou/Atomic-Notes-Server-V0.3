@@ -146,6 +146,7 @@ function fixture() {
     notesDb: async () => ({
       collection(name: string) {
         dbCalls.push(name);
+        if (name === 'vaults') return {findOne: async () => null};
         if (name === 'operation_locks') return {
           updateOne: async () => {
             assert.equal(lockHeld, false);

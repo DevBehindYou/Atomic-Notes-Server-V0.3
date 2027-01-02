@@ -170,7 +170,7 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     const readOnly = ['GET', 'HEAD'].includes(c.req.method);
     const release = readOnly ? null : await acquireOperationLock(await getDb(), `notes:${c.get('userId')}`, 15000);
     try {
-      if (!readOnly && !c.req.path.endsWith('/vault-archive') && !c.req.path.endsWith('/vault-reset')) {
+      if (!readOnly && !c.req.path.endsWith('/push') && !c.req.path.endsWith('/manual-push') && !c.req.path.endsWith('/vault-archive') && !c.req.path.endsWith('/vault-reset')) {
         const current = await collections.vaults(await getDb()).findOne({_id:c.get('userId')},{projection:{generation:1}});
         if(current?.generation && current.generation!==c.req.header('X-Atomic-Vault'))
           throw httpError('vault_changed',409);
@@ -370,6 +370,9 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     if (rows.length === 0) return c.json({ ok: true, results: [] });
     if (browserStandard && rows.some(row => row.enc_v !== 0)) return c.json({ error: 'protected_note' }, 403);
 
+    const activeVault = await collections.vaults(db).findOne({_id:userId},{projection:{generation:1}});
+    if(activeVault?.generation && activeVault.generation!==c.req.header('X-Atomic-Vault'))
+      throw httpError('vault_changed',409);
     // One lookup serves both: reject another account's IDs before touching Drive, and find this user's existing notes.
     const found = await collections.notes(db).find({ _id: { $in: rows.map(row => row.id) } }, browserPrimary).toArray();
     if (found.some((doc) => doc.userId !== userId)) return c.json({ error: 'note_id_conflict' }, 409);
