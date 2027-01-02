@@ -91,7 +91,7 @@ export const atomicUserSchema = refundCreditMetadataSchema.safeExtend({
   noteLimitExpiresAt: z.date().optional(),
   // Absent on legacy wallets. Never infer tier identity from 50 alone.
   capacityVersion: z.literal(2).optional(),
-  autoConvertThreshold: z.number().int().min(41).max(80).optional(),
+  autoConvertThreshold: z.number().int().min(40).max(80).optional(),
   autoConvertRevision: z.guid().optional(),
   historyRetentionVersion: z.literal(1).optional(),
   historySequence: z.number().refine(Number.isInteger).nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
@@ -104,6 +104,7 @@ export const atomicUserSchema = refundCreditMetadataSchema.safeExtend({
   logoutFundingRevision: z.number().refine(Number.isInteger).nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   energyCap: z.number().refine(Number.isInteger).default(120),
   lastDailyGrantAt: z.date().nullable().default(null),
+  lastWorkerGrantAt: z.date().optional(),
   lastStandardSyncAt: z.date().nullable().default(null),
   createdAt: z.date(), // needed for the Controller dashboard's "new in 7 days" stat — missing in this backend's first pass
 });
@@ -161,6 +162,7 @@ export type EnergyLedgerDoc = z.infer<typeof energyLedgerSchema>;
 //   enc_v                -> encV
 // ---------------------------------------------------------------------------
 export const vaultSchema = z.object({
+  generation: z.string().optional(),
   _id: z.guid(), // == userId
   verifier: z.string(),
   kdf: z.literal('argon2id'),

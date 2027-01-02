@@ -32,6 +32,7 @@ vault.get('/', async (c) => {
   if (!row) return c.json({ enabled: false }, 404);
   return c.json({
     enabled: true,
+    generation: row.generation,
     verifier: row.verifier,
     kdf: row.kdf,
     kdfMemory: row.kdfMemory,

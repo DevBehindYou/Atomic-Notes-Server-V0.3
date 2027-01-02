@@ -6,7 +6,8 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { openingGrant } from '../src/lib/energyPolicy';
+import { openingGrant, workerWeekStart } from '../src/lib/energyPolicy';
+import { assertSyncWindow } from '../src/lib/syncWindow';
 import { mapConcurrent } from '../src/lib/concurrency';
 import { escapeRegex } from '../src/lib/validation';
 import { registerErrorHandler } from '../src/middleware/errorHandler';
@@ -21,6 +22,40 @@ import { httpError } from '../src/lib/httpError';
 import { SUPPORT_URL, WELCOME_NOTIFICATIONS } from '../src/lib/welcomeNotifications';
 import { retentionArguments } from '../src/db/syncRetention';
 import * as provenanceInspection from '../src/db/ledgerProvenanceInspection';
+
+test('automatic sync reopens at the next UTC hour, including at year rollover', () => {
+  for (const boundary of ['2028-01-01T00:00:00Z', '2027-03-14T07:00:00Z', '2027-11-07T06:00:00Z']) {
+    const reset = Date.parse(boundary);
+    const wallet = { lastStandardSyncAt: new Date(reset - 60000) };
+    for (const ms of [60000, 1001, 1000, 1]) {
+      const now = new Date(reset - ms);
+      assert.throws(() => assertSyncWindow('standard', wallet, now),
+        (e: any) => e.message === 'sync_cooldown' && e.status === 429 &&
+          e.details.retry_after_seconds === Math.ceil(ms / 1000));
+      assert.doesNotThrow(() => assertSyncWindow('instant', wallet, now));
+    }
+    assert.doesNotThrow(() => assertSyncWindow('standard', wallet, new Date(reset)));
+    assert.throws(() => assertSyncWindow('standard', { lastStandardSyncAt: new Date(reset) },
+      new Date(reset + 3599999)), /sync_cooldown/);
+  }
+});
+
+test('the worker bonus resets at the same Monday UTC instant worldwide', () => {
+  for (const boundary of ['2027-01-04T00:00:00Z', '2027-07-05T00:00:00Z', '2029-01-01T00:00:00Z']) {
+    const monday = new Date(boundary);
+    const before = new Date(monday.getTime() - 1);
+    assert.equal(workerWeekStart(before).getTime(), monday.getTime() - 7 * 86400000);
+    assert.deepEqual(workerWeekStart(monday), monday);
+    assert.deepEqual(workerWeekStart(new Date(monday.getTime() + 7 * 86400000 - 1)), monday);
+  }
+  for (const local of ['2027-01-03T16:00:00-08:00', '2027-01-04T01:00:00+01:00',
+    '2027-01-04T08:00:00+08:00', '2027-01-04T09:00:00+09:00']) {
+    const now = new Date(local);
+    assert.deepEqual(workerWeekStart(now), new Date('2027-01-04T00:00:00Z'));
+    const wallet = { energy: 0, energyCap: 120, lastDailyGrantAt: new Date(now.getTime() - 1) };
+    assert.equal(openingGrant(wallet, now), 20);
+  }
+});
 
 test('opening earns one capped grant per UTC date, even after missed days', () => {
   const now = new Date('2027-01-06T00:00:00Z');

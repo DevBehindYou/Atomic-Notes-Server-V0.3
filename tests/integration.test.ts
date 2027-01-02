@@ -590,6 +590,89 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     failDelete = false;
   });
 
+  await t.test('client time zones cannot change the daily or weekly reset', async () => {
+    const account = await user();
+    const second = await createSession(db, account.id);
+    const post = async (path: string, token: string, zone: string) => {
+      const r = await app.request('/api/energy/' + path, {
+        method: 'POST', body: '{}',
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'X-Atomic-Time-Zone': zone },
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+    const wallet = async () => (await collections.atomicUsers(db).findOne({ _id: account.id }))!;
+    await post('open', account.token, 'invalid/example');
+    assert.deepEqual(await post('open', account.token, 'Asia/Tokyo'), { grant: null });
+    await post('worker', second, 'America/New_York');
+    assert.deepEqual(await post('worker', account.token, 'Europe/Paris'), { status: 'claimed' });
+    assert.deepEqual(await post('open', second, 'Pacific/Honolulu'), { grant: null });
+    assert.equal((await wallet()).energy, 40);
+  });
+
+  await t.test('weekly worker bonus is account-wide, independent of daily energy and uses a Monday boundary', async () => {
+    const account = await user();
+    const secondDevice = await createSession(db, account.id);
+    const claim = (token = account.token) => request('/energy/worker', 'POST', {}, token);
+    assert.equal((await request('/energy/worker', 'POST', {})).status, 401);
+    assert.equal((await request('/energy/worker', 'POST', { added: 99, week: 2080 }, account.token)).status, 400);
+    const replies = await Promise.all([claim(), claim(secondDevice), claim(), claim(secondDevice)]);
+    for (const r of replies) assert.equal(r.status, 200);
+    const receipts = await Promise.all(replies.map(r => r.json() as Promise<{ status: string }>));
+    assert.deepEqual(receipts.filter(r => r.status === 'credited'), [
+      { status: 'credited', grant: { added: 20, energy: 20, cap: 120 } },
+    ]);
+    assert.equal(receipts.filter(r => r.status === 'claimed').length, 3);
+    const filter = { _id: account.id };
+    const wallet = () => collections.atomicUsers(db).findOne(filter).then(w => w!);
+    const rows = () => collections.energyLedger(db).find({ userId: account.id, reason: 'worker_grant' }).toArray();
+    assert.equal((await wallet()).lastDailyGrantAt, null);
+    assert.equal((await rows()).length, 1);
+    assert.equal((await rows())[0].energyDelta, 20);
+    assert.equal((await rows())[0].coinsDelta, 0);
+    assert.deepEqual(await energyGrantDaily(db, account.id), { added: 20, energy: 40, cap: 120 });
+    assert.deepEqual(await (await claim()).json(), { status: 'claimed' });
+    assert.equal((await wallet()).energy, 40);
+    const lastWeek = new Date(Date.now() - 7 * 86400000);
+    await collections.atomicUsers(db).updateOne(filter, { $set: { lastWorkerGrantAt: lastWeek, energy: 110 } });
+    assert.deepEqual(await (await claim()).json(), { status: 'no_room' });
+    assert.equal((await wallet()).lastWorkerGrantAt!.getTime(), lastWeek.getTime());
+    await collections.atomicUsers(db).updateOne(filter, { $set: { energy: 100 } });
+    assert.deepEqual(await (await claim()).json(), { status: 'credited', grant: { added: 20, energy: 120, cap: 120 } });
+    assert.deepEqual(await (await claim(secondDevice)).json(), { status: 'claimed' });
+    assert.equal((await rows()).length, 2);
+    assert.equal((await wallet()).coins, 5);
+    assert.deepEqual(await (await claim((await user()).token)).json(),
+      { status: 'credited', grant: { added: 20, energy: 20, cap: 120 } });
+  });
+
+  await t.test('a full wallet consumes the week once without any credit, even after spending', async () => {
+    const account = await user();
+    const device = await createSession(db, account.id);
+    const col = collections.atomicUsers(db);
+    const filter = { _id: account.id };
+    const claim = async (token: string) => {
+      const response = await request('/energy/worker', 'POST', {}, token);
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    await col.updateOne(filter, { $set: { energy: 120 } });
+    const results = await Promise.all([claim(account.token), claim(device)]);
+    assert.deepEqual(results.map(r => (r as {status:string}).status).sort(), ['claimed', 'full']);
+    const wallet = (await col.findOne(filter))!;
+    assert.equal(wallet.energy, 120);
+    assert.ok(wallet.lastWorkerGrantAt instanceof Date);
+    assert.equal(wallet.lastDailyGrantAt, null);
+    await col.updateOne(filter, { $inc: { energy: -40 } });
+    assert.deepEqual(await claim(account.token), { status: 'claimed' });
+    assert.deepEqual(await claim(device), { status: 'claimed' });
+    assert.equal((await col.findOne(filter))!.energy, 80);
+    assert.equal(await collections.energyLedger(db).countDocuments({ userId: account.id, reason: 'worker_grant' }), 0);
+    const lastWeek = new Date(Date.now() - 7 * 86400000);
+    await col.updateOne(filter, { $set: { lastWorkerGrantAt: lastWeek } });
+    assert.deepEqual(await claim(device), { status: 'credited', grant: { added: 20, energy: 100, cap: 120 } });
+  });
+
   await t.test('wallet transactions roll back and concurrent daily grants apply once', async () => {
     const walletUser = await user();
     await energyEnsure(db, walletUser.id);
@@ -1785,7 +1868,10 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
     assert.equal(refused.status, 429);
     const body = await json(refused);
     assert.equal(body.error, 'sync_cooldown');
-    assert.ok(body.retry_after_seconds > 3500 && body.retry_after_seconds <= 3600, `retry after ${body.retry_after_seconds}`);
+    const admitted = (await wallet(account.id)).lastStandardSyncAt!.getTime();
+    const reset = (Math.floor(admitted / 3600000) + 1) * 3600000;
+    assert.ok(body.retry_after_seconds >= Math.ceil((reset - Date.now()) / 1000));
+    assert.ok(body.retry_after_seconds <= Math.ceil((reset - admitted) / 1000));
     assert.equal(refused.headers.get('retry-after'), String(body.retry_after_seconds));
     assert.equal(writes, before);
     assert.equal((await wallet(account.id)).energy, energy);
@@ -2079,34 +2165,38 @@ test('Server contracts with a real MongoDB replica set and a fake Drive adapter'
       const w = (await state()).wallet;
       assert.deepEqual([w.energy,w.coins],[energy,coins]);
     };
-    await setBalance(60);
+    await setBalance(45);
+    await close(await debit());
+    await expectWallet(35,5);
+    for (const value of [39,41,41.5,60,80,81]) assert.ok((await set(value)).status >= 400);
+    assert.equal((await set(40)).status,200);
+    assert.equal((await set(40)).status,409);
+    await close(await debit()); // Already low, no crossing.
+    await expectWallet(25,5);
+    // Existing opt-ins cannot use a stale custom threshold.
+    await collections.atomicUsers(db).updateOne({_id:a.id},{$set:{energy:60,autoConvertThreshold:60}});
+    assert.equal((await state()).auto_convert.threshold,40);
     await close(await debit());
     await expectWallet(50,5);
-    for (const value of [40,41.5,81]) assert.ok((await set(value)).status >= 400);
-    assert.equal((await set(60)).status,200);
-    assert.equal((await set(70)).status,409);
-    await close(await debit()); // Already low, no crossing.
-    await expectWallet(40,5);
-    await setBalance(70);
     await close(await debit());
-    await expectWallet(60,5); // Exactly equal is not below.
+    await expectWallet(40,5); // Exactly equal is not below.
     await close(await debit(),false);
-    await expectWallet(60,5); // Full refund.
+    await expectWallet(40,5); // Full refund.
     await close(await debit());
-    await expectWallet(90,4);
+    await expectWallet(70,4);
     await close(await debit());
-    await expectWallet(80,4);
-    await setBalance(61);
+    await expectWallet(60,4);
+    await setBalance(45);
     await close(await debit());
-    await expectWallet(91,3);
-    await setBalance(60);
+    await expectWallet(75,3);
+    await setBalance(40);
     const pending = await debit();
     const rev = (await state()).auto_convert.revision;
     assert.equal((await set(null,rev)).status,200);
     await close(pending);
-    await expectWallet(50,3);
+    await expectWallet(30,3);
     assert.equal((await state()).auto_convert.threshold,null);
-    assert.equal((await set(41, (await state()).auto_convert.revision)).status,200);
+    assert.equal((await set(40, (await state()).auto_convert.revision)).status,200);
     await collections.atomicUsers(db).updateOne({_id:a.id},{$set:{energy:41,coins:0}});
     await close(await debit());
     await expectWallet(31,0);

@@ -1,4 +1,7 @@
 import { saveNoteMetadata, saveNoteMetadataBatch, type NoteMetadataEntry } from '../lib/noteMetadata.js';
+import { archiveVault } from '../lib/vaultArchive.js';
+import { directNotes } from '../lib/directNotes.js';
+import { driveClient } from '../lib/googleDrive.js';
 import { finishSync, findSync, openManualSync, openSync, recordSyncQuotaRefusal, recordSyncResult, settleAbandonedSyncs, type SyncOperation } from '../lib/syncOperation.js';
 import { currentPerf, runWithPerf, timedDrive } from '../lib/perf.js';
 import { effectiveNoteLimit } from '../lib/noteCapacity.js';
@@ -167,6 +170,11 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     const readOnly = ['GET', 'HEAD'].includes(c.req.method);
     const release = readOnly ? null : await acquireOperationLock(await getDb(), `notes:${c.get('userId')}`, 15000);
     try {
+      if (!readOnly && !c.req.path.endsWith('/push') && !c.req.path.endsWith('/manual-push') && !c.req.path.endsWith('/vault-archive') && !c.req.path.endsWith('/vault-reset')) {
+        const current = await collections.vaults(await getDb()).findOne({_id:c.get('userId')},{projection:{generation:1}});
+        if(current?.generation && current.generation!==c.req.header('X-Atomic-Vault'))
+          throw httpError('vault_changed',409);
+      }
       const logoutPath = c.req.path.endsWith('/logout-attempt') || c.req.path.endsWith('/logout-attempt/abort');
       if (!readOnly && !c.req.path.endsWith('/push') && !c.req.path.endsWith('/manual-push') && !logoutPath) {
         // The lock is ours, so an operation still pending belongs to a request that died.
@@ -225,7 +233,8 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     }
 
     if (!account.driveRootFolderId) throw Object.assign(new Error('drive_not_initialized'), { status: 409 });
-    return { google: driveCallsFor(accessToken, refreshToken), driveFolderId: account.driveRootFolderId };
+    return { google: driveCallsFor(accessToken, refreshToken), driveFolderId: account.driveRootFolderId,
+      account: account.googleAccountId, direct: () => driveClient(accessToken,refreshToken) };
   }
 
   // ---------------------------------------------------------------------------
@@ -305,6 +314,30 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     return c.json({ ok: true, results, charged, refunded });
   }
 
+  if (!browserStandard) notesRoute.on('POST', ['/vault-archive','/vault-reset'], async c=>{
+    const db=await getDb(), user=c.get('userId') as string;
+    const provider=await getLiveGoogleTokens(db,user);
+    const reset=c.req.path.endsWith('/vault-reset')?await c.req.json():undefined;
+    return c.json(await archiveVault(db,user,id=>provider.google.getNoteFileContent(id),reset));
+  });
+
+  if (!browserStandard) notesRoute.on('POST', ['/direct/begin','/direct/commit'], async c=>{
+    const db=await getDb(), user=c.get('userId') as string;
+    const result=await directNotes(db,user,c.get('sessionToken'),await c.req.json(),
+      c.req.path.endsWith('/commit'),async()=>{
+        const session=await getLiveGoogleTokens(db,user);
+        const client=session.direct();
+        return {
+          folder:session.driveFolderId,account:session.account,
+          allocate:async count=>(await client.files.generateIds({count,space:'drive'})).data.ids??[],
+          metadata:async fileId=>(await client.files.get({fileId,
+            fields:'id,name,parents,ownedByMe,trashed,size,sha256Checksum,headRevisionId'})).data,
+          trash:session.google.deleteNoteFile
+        };
+      });
+    return 'operation' in result?pushResponse(c,result.operation):c.json(result.ticket);
+  });
+
   notesRoute.on('POST', ['/push', '/manual-push'], async (c) => {
     const pushStarted = performance.now();
     const userId = c.get('userId') as string;
@@ -337,6 +370,9 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     if (rows.length === 0) return c.json({ ok: true, results: [] });
     if (browserStandard && rows.some(row => row.enc_v !== 0)) return c.json({ error: 'protected_note' }, 403);
 
+    const activeVault = await collections.vaults(db).findOne({_id:userId},{projection:{generation:1}});
+    if(activeVault?.generation && activeVault.generation!==c.req.header('X-Atomic-Vault'))
+      throw httpError('vault_changed',409);
     // One lookup serves both: reject another account's IDs before touching Drive, and find this user's existing notes.
     const found = await collections.notes(db).find({ _id: { $in: rows.map(row => row.id) } }, browserPrimary).toArray();
     if (found.some((doc) => doc.userId !== userId)) return c.json({ error: 'note_id_conflict' }, 409);
@@ -647,6 +683,14 @@ export function createNotesRoute(drive: DriveAdapter = { createNoteFile, updateN
     const nextCursor = hasMore ? metaRows[metaRows.length - 1].syncSequence ?? 0 : upper;
     if (metaRows.length === 0) return c.json({ rows: [], cursor, nextCursor, hasMore: false });
 
+    if (!browserStandard && c.req.query('direct')==='1') {
+      const owner=await collections.googleAccounts(db).findOne({userId},{projection:{googleAccountId:1}});
+      if(!owner)throw httpError('no_google_account_linked',409);
+      return c.json({cursor,nextCursor,hasMore,account:owner.googleAccountId,
+        rows:metaRows.map(m=>({id:m._id,version:m.localVersion,kind:m.kind,pinned:m.pinned,
+          important:m.important??false,deleted:m.deleted,created_at:m.createdAt.toISOString(),
+          updated_at:m.updatedAt.toISOString(),enc_v:m.encV,file:m.driveFileId,hash:m.contentHash}))});
+    }
     // A page made entirely of protected markers can be read from metadata alone.
     const provider = !browserStandard || metaRows.some(row => row.encV === 0)
       ? await getLiveGoogleTokens(db, userId) : null;

@@ -1,3 +1,5 @@
+import { publicArchiveKey } from './lib/vaultArchive.js';
+import { getDb } from './db/mongo.js';
 import { preventApiCaching } from './middleware/preventApiCaching.js';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -33,6 +35,8 @@ app.use(
 registerErrorHandler(app);
 
 app.get('/health', (c) => c.json({ ok: true }));
+let pin: string|undefined;
+app.get('/archive-key',async c=>c.json({key:pin??=await publicArchiveKey(await getDb())}));
 app.route('/capabilities', capabilitiesRoute);
 // C38: registers nothing unless ATOMIC_DELEGATION_VERIFY_ENABLED=true, and has no deployed verifier wiring.
 app.route('/delegation', delegationRoute);

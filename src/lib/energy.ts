@@ -1,4 +1,4 @@
-import { ENERGY, defaults, deployedEconomy, openingGrant } from './energyPolicy.js';
+import { ENERGY, defaults, deployedEconomy, openingGrant, workerWeekStart } from './energyPolicy.js';
 import { policy } from './controllerPolicy.js';
 import { capacityExpiry, effectiveNoteLimit } from './noteCapacity.js';
 import { validateOrderedHistory } from './ledgerSequence.js';
@@ -50,6 +50,7 @@ function requireCurrentQuote(version: string | undefined, kind: 'convert' | 'cap
 }
 
 export class EnergyError extends Error {
+  readonly expose = true;
   readonly status = 409;
   code: 'policy_version_changed' | 'insufficient_coins' | 'insufficient_energy' | 'energy_cap_exceeded' | 'invalid_amount' | 'note_limit_ceiling' | 'coin_request_id_required';
   constructor(code: EnergyError['code']) {
@@ -165,6 +166,36 @@ export async function energyGrantDaily(db: Db, userId: string) {
   });
 }
 
+export async function claimWorkerEnergy(db: Db, userId: string) {
+  const added = 20;
+  const now = new Date();
+  return withTransaction(async session => {
+    const col = collections.atomicUsers(db);
+    const current = await col.findOne({ _id: userId }, { session }) ??
+      await initWalletInSession(db, userId, session);
+    if (current.lastWorkerGrantAt && current.lastWorkerGrantAt >= workerWeekStart(now)) {
+      return { status: 'claimed' };
+    }
+    // A full wallet forfeits this week. A partially filled wallet can
+    // make room for the whole bonus without losing a fraction of it.
+    const full = current.energy >= current.energyCap;
+    if (!full && current.energy + added > current.energyCap) return { status: 'no_room' };
+    const updated = await col.findOneAndUpdate(
+      { _id: userId, lastWorkerGrantAt: current.lastWorkerGrantAt ?? { $exists: false } },
+      { $inc: { energy: full ? 0 : added }, $set: { lastWorkerGrantAt: now } },
+      { session, returnDocument: 'after' },
+    );
+    if (!updated) return { status: 'claimed' };
+    if (full) return { status: 'full' };
+    await appendLedger(db, session, {
+      _id: randomUUID(), userId, createdAt: now, kind: 'admin_adjust', reason: 'worker_grant',
+      coinsDelta: 0, energyDelta: added, resultingCoins: updated.coins,
+      resultingEnergy: updated.energy, note: 'Weekly worker bonus',
+    }, updated);
+    return { status: 'credited', grant: { added, energy: updated.energy, cap: updated.energyCap } };
+  });
+}
+
 /** energy_convert — coins -> energy at the quoted rate. Hard-rejects if it would exceed the cap. */
 export async function energyConvert(db: Db, userId: string, coins: number, requestId?: string, version?: string): Promise<void> {
   if (!Number.isSafeInteger(coins) || coins <= 0) throw new EnergyError('invalid_amount');
@@ -184,13 +215,16 @@ export async function energyConvert(db: Db, userId: string, coins: number, reque
   });
 }
 
+// A prior opt-in remains on. Ignore the old slider value during settlement.
+export const AUTO_CONVERT_BELOW = 40;
+
 /** Called only within the transaction closing a charged sync. Its status is
  * the idempotency guard. A later settings revision cancels in-flight consent. */
 export async function convertOnCrossing(db: Db, session: import('mongodb').ClientSession,
   userId: string, revision: string) {
   const current = await collections.atomicUsers(db).findOne({ _id: userId }, { session });
   if (!current || current.autoConvertRevision !== revision || !current.autoConvertThreshold ||
-      current.energy >= current.autoConvertThreshold || ENERGY.coinToEnergy !== 40 ||
+      current.energy >= AUTO_CONVERT_BELOW || ENERGY.coinToEnergy !== 40 ||
       current.energy + 40 > current.energyCap) return;
   const wallet = await prepareCoinWallet(db, current, session);
   if (wallet.coins < 1) return;
