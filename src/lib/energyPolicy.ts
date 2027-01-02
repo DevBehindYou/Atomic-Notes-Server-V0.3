@@ -1,5 +1,13 @@
 import { z } from 'zod';
 
+/** Monday at 00:00 UTC for every account. */
+export function workerWeekStart(now: Date) {
+  const monday = new Date(now);
+  monday.setUTCHours(0, 0, 0, 0);
+  monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7);
+  return monday;
+}
+
 /** Production days begin at midnight UTC. Null means already claimed.
  * Zero means this opening consumes the window at full capacity. */
 export function openingGrant(wallet: { lastDailyGrantAt: Date | null, energy: number, energyCap: number }, now: Date) {

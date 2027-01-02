@@ -11,10 +11,12 @@ import { collections, type AtomicUserDoc } from '../db/collections.js';
 import { requireAuth } from '../middleware/auth.js';
 import {
   ENERGY,
+  AUTO_CONVERT_BELOW,
   EnergyError,
   NOTE_LIMIT,
   energyEnsure,
   energyGrantDaily,
+  claimWorkerEnergy,
   energyConvert,
   energyUpgradeNoteLimit,
   energyHistory,
@@ -77,7 +79,7 @@ function walletState(w: AtomicUserDoc | null) {
     note_limit_expires_at: w?.noteLimitExpiresAt && w.noteLimitExpiresAt > now
       ? w.noteLimitExpiresAt.toISOString() : null,
     auto_convert: {
-      threshold: w?.autoConvertThreshold ?? null,
+      threshold: w?.autoConvertThreshold ? AUTO_CONVERT_BELOW : null,
       revision: w?.autoConvertRevision ?? null,
     },
     limits: limitsToWire(),
@@ -121,6 +123,14 @@ function historyToWire(rows: Awaited<ReturnType<typeof energyHistory>>) {
   }));
 }
 
+energy.post('/worker', async c => {
+  const input = await c.req.json().catch(() => null);
+  if (new URL(c.req.url).search || !z.object({}).strict().safeParse(input).success) {
+    return c.json({ error: 'invalid_request' }, 400);
+  }
+  return c.json(await claimWorkerEnergy(await getDb(), c.get('userId') as string));
+});
+
 energy.post('/open', async (c) => {
   const grant = await energyGrantDaily(await getDb(), c.get('userId') as string);
   return c.json({ grant });
@@ -144,7 +154,7 @@ const policyVersion = z.string().regex(/^[a-f0-9]{16}$/).optional();
 // Compare the last settings revision to reject stale devices and delayed
 // retries. Enabling only arms future crossings, never an immediate debit.
 const autoConvertSchema = z.object({
-  threshold: z.number().int().min(41).max(80).nullable(),
+  threshold: z.literal(AUTO_CONVERT_BELOW).nullable(),
   revision: z.guid().nullable(),
   policy_version: z.string().regex(/^[a-f0-9]{16}$/),
 }).strict();

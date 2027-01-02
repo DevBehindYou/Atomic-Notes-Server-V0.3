@@ -5,8 +5,10 @@ export { fingerprintOf } from './syncFingerprint.js';
 import type { Db, ClientSession, FindOptions } from 'mongodb';
 import { collections, type AtomicUserDoc } from '../db/collections.js';
 import { withTransaction } from '../db/mongo.js';
-import { ENERGY, EnergyError, energyWallet, convertOnCrossing } from './energy.js';
+import { ENERGY, EnergyError, energyWallet, convertOnCrossing, AUTO_CONVERT_BELOW } from './energy.js';
 import { httpError } from './httpError.js';
+import { assertSyncWindow } from './syncWindow.js';
+export { assertSyncWindow } from './syncWindow.js';
 
 /** [unchanged]: the note already held exactly this content, so nothing was written to Drive. */
 export type SyncResult = { id: string; ok: boolean; updated_at?: string; error?: string; version?: number; seq?: number; unchanged?: boolean };
@@ -81,7 +83,7 @@ export async function beginSync(db: Db, userId: string, requestId: string, rows:
 }
 
 /** [beginSync] for a caller that already looked the request up and found nothing. */
-export async function openSync(db: Db, userId: string, requestId: string, rows: { id: string }[], mode: 'standard' | 'instant') {
+export async function openSync(db: Db, userId: string, requestId: string, rows: { id: string }[], mode: 'standard' | 'instant', noWrites = false) {
   await settleAbandonedSyncs(db, userId);
   const wallet = await energyWallet(db, userId);
   const fingerprint = fingerprintOf(rows, mode);
@@ -89,7 +91,7 @@ export async function openSync(db: Db, userId: string, requestId: string, rows: 
   // A standard sync may start once per interval, by the Server's clock. Nothing is recorded or charged when it
   // is refused; instant sync is the way to send changes sooner.
   assertSyncWindow(mode, wallet, now);
-  if (rows.length === 0) {
+  if (rows.length === 0 || noWrites) {
     // Nothing to charge, so there is nothing to keep atomic with the operation record.
     const operation: SyncOperation = { _id: operationId(userId, requestId), userId, fingerprint, mode, rowIds: rows.map((row) => row.id),
       policyCost: mode === 'instant' ? ENERGY.syncInstantCost : ENERGY.syncStandardCost,
@@ -145,14 +147,6 @@ export async function openManualSync(db: Db, userId: string, requestId: string, 
   });
 }
 
-/** Shared standard interval evaluated with the caller's wallet/time. */
-export function assertSyncWindow(mode: 'standard' | 'instant', wallet: Pick<AtomicUserDoc, 'lastStandardSyncAt'>, now: Date) {
-  if (mode === 'standard' && wallet.lastStandardSyncAt !== null) {
-    const waitMs = wallet.lastStandardSyncAt.getTime() + ENERGY.standardSyncIntervalMs - now.getTime();
-    if (waitMs > 0) throw httpError('sync_cooldown', 429, { retry_after_seconds: Math.ceil(waitMs / 1000) });
-  }
-}
-
 /** Manual sync and logout can pin a price across batches. */
 export async function debitSyncInSession(db: Db, userId: string, requestId: string, rows: { id: string }[],
   mode: 'standard' | 'instant', fingerprint: string, now: Date, session: ClientSession,
@@ -163,7 +157,7 @@ export async function debitSyncInSession(db: Db, userId: string, requestId: stri
   if (current.energy < charged) throw new EnergyError('insufficient_energy');
   const operation: SyncOperation = { _id: operationId(userId, requestId), userId, fingerprint, mode, rowIds: rows.map((row) => row.id),
     ...(current.autoConvertRevision && current.autoConvertThreshold &&
-      current.energy >= current.autoConvertThreshold && current.energy - charged < current.autoConvertThreshold
+      current.energy >= AUTO_CONVERT_BELOW && current.energy - charged < AUTO_CONVERT_BELOW
       ? { autoConvertRevision: current.autoConvertRevision } : {}),
     ...(manualRoot ? { manualRoot } : {}), policyCost: charged, charged, createdAt: now, previousStandardAt: current.lastStandardSyncAt, status: 'pending', results: [], refunded: 0 };
   await collections.atomicUsers(db).updateOne({ _id: userId }, {

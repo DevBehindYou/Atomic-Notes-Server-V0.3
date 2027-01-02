@@ -20,6 +20,7 @@ export const ledgerEvent = {
       { case: { $and: [adjust, reason('controller_reversal')] }, then: 'reversal' },
       { case: { $and: [adjust, reason('coin_expired'), negative('$coinsDelta')] }, then: 'expiry' },
       { case: { $and: [adjust, reason('sync_refund'), { $eq: ['$coinsDelta', 0] }, positive('$energyDelta')] }, then: 'refund' },
+      { case: { $and: [adjust, reason('worker_grant'), positive('$energyDelta')] }, then: 'grant' },
       { case: kind('daily_grant'), then: 'grant' },
       { case: { $and: [kind('convert'), negative('$coinsDelta'), positive('$energyDelta')] }, then: 'conversion' },
       { case: { $and: [kind('purchase'), negative('$coinsDelta'), { $eq: ['$energyDelta', 0] }] }, then: 'upgrade' },
